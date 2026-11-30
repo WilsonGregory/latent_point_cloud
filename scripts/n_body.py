@@ -607,96 +607,6 @@ class SimpleConv(eqx.Module):
         # return jnp.stack([positions, velocities], axis=1)
 
 
-class TiersCNN(eqx.Module):
-    """
-    Takes in an image with in_c channels and outputs n_particles with positions. This model
-    consists of convolution layers with nonlinearities. It then normalizes each channel to the range
-    0 to 1, applies n_particles tiers of gaussians (with small overlap) and sums over the positions
-    to get
-    followed by a single fully connected linear layer to the output.
-    """
-
-    D: int
-    n_particles: int
-    activation_f: Callable
-
-    layers: list[eqx.nn.Conv]
-
-    def __init__(
-        self: Self,
-        D: int,
-        in_c: int,
-        n_particles: int,
-        width: int,
-        n_hidden_layers: int,
-        spatial_size: int,
-        kernel_size: int | Sequence[int] = 3,
-        activation_f: Callable = jax.nn.gelu,
-        *,
-        key: PRNGKeyArray,
-    ) -> None:
-        assert n_hidden_layers > 0
-
-        self.D = D
-        self.n_particles = n_particles
-        self.activation_f = activation_f
-
-        key, subkey = random.split(key)
-        self.layers = [eqx.nn.Conv(D, in_c, width, kernel_size, padding="SAME", key=subkey)]
-        for _ in range(n_hidden_layers):
-            key, subkey = random.split(key)
-            self.layers.append(
-                eqx.nn.Conv(D, width, width, kernel_size, padding="SAME", key=subkey)
-            )
-
-        key, subkey = random.split(key)
-        self.layers.append(
-            eqx.nn.Conv(D, width, n_particles, kernel_size, padding="SAME", key=subkey)
-        )
-
-    def get_particle_density(
-        self: Self, x: Float[Array, "in_c spatial"]
-    ) -> Float[Array, "n_particles spatial"]:
-        for layer in self.layers[:-1]:
-            x = self.activation_f(layer(x))
-
-        x = self.layers[-1](x)  # (n_particles,spatial)
-
-        # # for each channel, set the the values vary spatially from 0 to 2.
-        # x -= jnp.min(x, axis=tuple(range(1, 1 + self.D)), keepdims=True)  # set the min to 0
-        # x /= jnp.max(x, axis=tuple(range(1, 1 + self.D)), keepdims=True)  # set the max to 0
-
-        # I wonder if the gaussian means can be learned?
-        # means of n_particles gaussians
-        gaussian_means = jnp.linspace(1, 2, self.n_particles).reshape(
-            (self.n_particles,) + (1,) * self.D
-        )
-        stdev = 1 / (2 * self.n_particles)  # this behaves like a temperature?
-        var = stdev**2
-        # ugh this has a feel of particles/mcmc stuff
-
-        # one gaussian for each particle
-        x = (1 / jnp.sqrt(2 * jnp.pi * var)) * jnp.exp(-((x - gaussian_means) ** 2) / (2 * var))
-        # convert to a density over spatial dims. So spatially it should add up to 1.
-        x /= jnp.sum(x, axis=tuple(range(1, 1 + self.D)), keepdims=True)
-
-        return x
-
-    def __call__(
-        self: Self, x: Float[Array, "in_c spatial"]
-    ) -> Float[Array, "n_particles out_c D"]:
-        x = self.get_particle_density(x)
-        spatial_dims = x.shape[1:]
-
-        _, positions = get_indices(spatial_dims)  # (spatial,D)
-
-        # (n_particles,D)
-        x = jnp.sum(x[..., None] * positions[None], axis=tuple(range(1, 1 + self.D)))
-
-        return x[:, None]
-        # return jnp.stack([positions, velocities], axis=1)
-
-
 class LowRankSpatialAttention(eqx.Module):
     """
     Low-Rank Spatial Attention (LRSA), from "Simple yet Effective: Low-Rank Spatial Attention for
@@ -1507,21 +1417,21 @@ def train_and_eval(
         avg_dist_pred_y = float(avg_relative_dist(mapper.map(trained_model, test_x))[0])
         avg_dist_y = float(avg_relative_dist(test_y)[0])
 
-        nrows, ncols = 1, 1
+        nrows, ncols = 1, 3
         _, axs = plt.subplots(
             nrows, ncols, figsize=(5 * ncols, 5 * nrows), subplot_kw={"box_aspect": 1}
         )
-        # plot_image(axs[0], test_x[0, 0], "input image")
-        # plot_bodies(
-        #     axs[1],
-        #     D,
-        #     0,
-        #     test_y[None, 0, :, 0],
-        #     None,
-        #     None,
-        #     jnp.ones(n_points),
-        #     f"truth (mean dist {avg_dist_y:.3f})",
-        # )
+        plot_image(axs[0], test_x[0, 0], "input image")
+        plot_bodies(
+            axs[1],
+            D,
+            0,
+            test_y[None, 0, :, 0],
+            None,
+            None,
+            jnp.ones(n_points),
+            f"truth (mean dist {avg_dist_y:.3f})",
+        )
         plot_bodies(
             axs,
             D,
@@ -1631,44 +1541,36 @@ if __name__ == "__main__":
 
     key, *subkeys = random.split(key, num=10)
     model_list = [
-        # {
-        #     **kwargs,
-        #     "model_name": "simple_conv",
-        #     "model": SimpleConv(
-        #         args.D, 1, args.n_bodies, 64, 3, args.side_length**args.D, key=subkeys[0]
-        #     ),
-        #     "lr": 1e-3,  # tuned, overfits
-        # },
-        # # {
-        # #     **kwargs,
-        # #     "model_name": "tiers_cnn",
-        # #     "model": TiersCNN(
-        # #         args.D, 1, args.n_bodies, 64, 3, args.side_length**args.D, key=subkeys[0]
-        # #     ),
-        # #     "lr": 1e-3,
-        # # },
-        # {
-        #     **kwargs,
-        #     "model_name": "LRSA",
-        #     "model": LowRankSpatialAttention(
-        #         args.D, 1, args.n_bodies, 64, 3, n_latents=8, key=subkeys[2]
-        #     ),
-        #     "lr": 1e-3,
-        # },
-        # {
-        #     **kwargs,
-        #     "model_name": "FullAttention",
-        #     "model": FullAttention(args.D, 1, args.n_bodies, 64, 3, key=subkeys[3]),
-        #     "lr": 1e-3,
-        # },
-        # {
-        #     **kwargs,
-        #     "model_name": "mlp_only",
-        #     "model": MLPOnly(
-        #         args.D, 1, args.n_bodies, 64, 0, args.side_length**args.D, key=subkeys[1]
-        #     ),
-        #     "lr": 1e-2,  # tuned, overfits massively
-        # },
+        {
+            **kwargs,
+            "model_name": "simple_conv",
+            "model": SimpleConv(
+                args.D, 1, args.n_bodies, 64, 3, args.side_length**args.D, key=subkeys[0]
+            ),
+            "lr": 1e-3,  # tuned, overfits
+        },
+        {
+            **kwargs,
+            "model_name": "LRSA",
+            "model": LowRankSpatialAttention(
+                args.D, 1, args.n_bodies, 64, 3, n_latents=8, key=subkeys[2]
+            ),
+            "lr": 1e-3,
+        },
+        {
+            **kwargs,
+            "model_name": "FullAttention",
+            "model": FullAttention(args.D, 1, args.n_bodies, 64, 3, key=subkeys[3]),
+            "lr": 1e-3,
+        },
+        {
+            **kwargs,
+            "model_name": "mlp_only",
+            "model": MLPOnly(
+                args.D, 1, args.n_bodies, 64, 0, args.side_length**args.D, key=subkeys[1]
+            ),
+            "lr": 1e-2,  # tuned, overfits massively
+        },
         {
             **kwargs,
             "model_name": "LatentPointCloud",
@@ -1677,12 +1579,12 @@ if __name__ == "__main__":
             ),
             "lr": 5e-4,  # tuned. For L=10240, use 5e-3
         },
-        # {
-        #     **kwargs,
-        #     "model_name": "Transolver",
-        #     "model": Transolver(args.D, 1, args.n_bodies, 64, 3, key=subkeys[5]),
-        #     "lr": 1e-3,  # tuned, doesn't really learn it
-        # },
+        {
+            **kwargs,
+            "model_name": "Transolver",
+            "model": Transolver(args.D, 1, args.n_bodies, 64, 3, key=subkeys[5]),
+            "lr": 1e-3,  # tuned, doesn't really learn it
+        },
     ]
 
     if args.lr_range is not None:
