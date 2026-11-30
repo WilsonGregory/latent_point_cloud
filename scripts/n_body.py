@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from typing import Literal, Self
 
 import equinox as eqx
+import ginjax.geometric as geom
 import jax
 import jax.numpy as jnp
 import matplotlib.axes
@@ -28,6 +29,14 @@ LETTERS = "abcdefghijklmnopqrstuvxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 # PLOTTING
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+
+def plot_image(
+    ax: matplotlib.axes.Axes | None,
+    img_data: Float[Array, " spatial"],
+    title: str,
+) -> None:
+    geom.GeometricImage(img_data, 0, img_data.ndim).plot(ax, title, colorbar=True)
 
 
 def plot_bodies(
@@ -365,7 +374,7 @@ def get_data(
     initial_velocity: bool,
     key: PRNGKeyArray,
     batch_size: int,
-    image_dir: pathlib.Path,
+    image_dir: pathlib.Path | None,
     plot_gif: bool,
 ) -> tuple[DataLoader[NBodyDataset], DataLoader[NBodyDataset], DataLoader[NBodyDataset]]:
     subkey1, subkey2, subkey3 = random.split(key, num=3)
@@ -1062,6 +1071,234 @@ class FullAttention(eqx.Module):
         return positions[:, None]
 
 
+class Transolver(eqx.Module):
+    """
+    Transolver (Wu et al., ICML 2024), following the structured mesh model of
+    https://github.com/thuml/Transolver (PDE-Solving-StandardBenchmark/model/
+    Transolver_Structured_Mesh_2D.py and Physics_Attention.py), written for any D.
+
+    Each pixel is a point with features (grid position, image channels), lifted to width by an MLP.
+    Each block is pre-norm Physics-Attention then a pre-norm MLP, each with a residual. Physics-
+    Attention, per head:
+        1. slice: conv projections x_mid, fx_mid of the points. A softmax over slice_num slices of
+           Linear(x_mid) / temperature gives each point soft slice weights w, and each slice token
+           is the w-weighted mean of fx_mid over the points.
+        2. attention among the slice_num slice tokens.
+        3. deslice: each point gets the w-weighted sum of the updated slice tokens, using the same
+           w as the slice step.
+    The last block ends with a LayerNorm and Linear to out_dim channels per point. Like the repo,
+    every Linear is initialized N(0, 0.02^2) with zero bias (timm's trunc_normal_ with the default
+    bounds of +-2 is effectively untruncated at std 0.02). This also overwrites the orthogonal init
+    of in_project_slice, as in the repo. Dropout (0 by default in the repo) and unified_pos are
+    omitted.
+
+    The repo maps points to points, so the output head is not from the repo. The last block's
+    out_dim is n_particles * D, so each point predicts every particle's position directly, and the
+    output is the mean of those predictions over the points.
+    """
+
+    class _PhysicsAttention(eqx.Module):
+        num_heads: int
+        temperature: Float[Array, "heads 1 1"]
+        in_project_x: eqx.nn.Conv
+        in_project_fx: eqx.nn.Conv
+        in_project_slice: eqx.nn.Linear
+        to_q: eqx.nn.Linear
+        to_k: eqx.nn.Linear
+        to_v: eqx.nn.Linear
+        to_out: eqx.nn.Linear
+
+        def __init__(
+            self: Self,
+            D: int,
+            width: int,
+            num_heads: int,
+            slice_num: int,
+            kernel_size: int,
+            *,
+            key: PRNGKeyArray,
+        ) -> None:
+            keys = random.split(key, num=7)
+            head_size = width // num_heads
+
+            self.num_heads = num_heads
+            self.temperature = 0.5 * jnp.ones((num_heads, 1, 1))
+            self.in_project_x = eqx.nn.Conv(
+                D, width, width, kernel_size, padding="SAME", key=keys[0]
+            )
+            self.in_project_fx = eqx.nn.Conv(
+                D, width, width, kernel_size, padding="SAME", key=keys[1]
+            )
+            self.in_project_slice = eqx.nn.Linear(head_size, slice_num, key=keys[2])
+            self.to_q = eqx.nn.Linear(head_size, head_size, use_bias=False, key=keys[3])
+            self.to_k = eqx.nn.Linear(head_size, head_size, use_bias=False, key=keys[4])
+            self.to_v = eqx.nn.Linear(head_size, head_size, use_bias=False, key=keys[5])
+            self.to_out = eqx.nn.Linear(width, width, key=keys[6])
+
+        def __call__(
+            self: Self, h: Float[Array, "n_points width"], spatial_dims: tuple[int, ...]
+        ) -> Float[Array, "n_points width"]:
+            n_points, width = h.shape
+            head_size = width // self.num_heads
+            grid = h.T.reshape((width,) + spatial_dims)  # channels first for the convs
+
+            def project(conv: eqx.nn.Conv) -> Float[Array, "heads n_points head_size"]:
+                out = conv(grid).reshape(width, n_points).T  # (n_points,width)
+                return out.reshape(n_points, self.num_heads, head_size).transpose(1, 0, 2)
+
+            fx_mid = project(self.in_project_fx)
+            x_mid = project(self.in_project_x)
+
+            # (1) slice: weights (heads,n_points,slice_num), softmax over the slices
+            slice_logits = jax.vmap(jax.vmap(self.in_project_slice))(x_mid)
+            temperature = jnp.clip(self.temperature, 0.1, 5)
+            slice_weights = jax.nn.softmax(slice_logits / temperature, axis=-1)
+            slice_norm = jnp.sum(slice_weights, axis=1)  # (heads,slice_num)
+            slice_tokens = jnp.einsum("hnc,hng->hgc", fx_mid, slice_weights)
+            slice_tokens = slice_tokens / (slice_norm + 1e-5)[..., None]  # (heads,slice_num,c)
+
+            # (2) attention among the slice tokens
+            q, k, v = (
+                jax.vmap(jax.vmap(proj))(slice_tokens) for proj in (self.to_q, self.to_k, self.to_v)
+            )
+            dots = jnp.einsum("hgc,hkc->hgk", q, k) * head_size**-0.5
+            out_tokens = jnp.einsum("hgk,hkc->hgc", jax.nn.softmax(dots, axis=-1), v)
+
+            # (3) deslice with the same weights, then merge the heads
+            out = jnp.einsum("hgc,hng->hnc", out_tokens, slice_weights)
+            out = out.transpose(1, 0, 2).reshape(n_points, width)
+            return jax.vmap(self.to_out)(out)
+
+    class _Block(eqx.Module):
+        ln_1: eqx.nn.LayerNorm
+        attn: "Transolver._PhysicsAttention"
+        ln_2: eqx.nn.LayerNorm
+        mlp: eqx.nn.MLP
+        ln_3: eqx.nn.LayerNorm | None
+        mlp2: eqx.nn.Linear | None
+
+        def __init__(
+            self: Self,
+            D: int,
+            width: int,
+            num_heads: int,
+            slice_num: int,
+            kernel_size: int,
+            mlp_ratio: int,
+            activation_f: Callable,
+            out_dim: int | None,
+            *,
+            key: PRNGKeyArray,
+        ) -> None:
+            """out_dim: if not None, this is the last block and it projects to out_dim channels."""
+            keys = random.split(key, num=3)
+            self.ln_1 = eqx.nn.LayerNorm(width)
+            self.attn = Transolver._PhysicsAttention(
+                D, width, num_heads, slice_num, kernel_size, key=keys[0]
+            )
+            self.ln_2 = eqx.nn.LayerNorm(width)
+            # the repo's MLP with n_layers=0: Linear, activation, Linear
+            self.mlp = eqx.nn.MLP(width, width, width * mlp_ratio, 1, activation_f, key=keys[1])
+            if out_dim is None:
+                self.ln_3, self.mlp2 = None, None
+            else:
+                self.ln_3 = eqx.nn.LayerNorm(width)
+                self.mlp2 = eqx.nn.Linear(width, out_dim, key=keys[2])
+
+        def __call__(
+            self: Self, h: Float[Array, "n_points width"], spatial_dims: tuple[int, ...]
+        ) -> Float[Array, "n_points channels"]:
+            h = self.attn(jax.vmap(self.ln_1)(h), spatial_dims) + h
+            h = jax.vmap(self.mlp)(jax.vmap(self.ln_2)(h)) + h
+            if self.ln_3 is not None and self.mlp2 is not None:
+                return jax.vmap(self.mlp2)(jax.vmap(self.ln_3)(h))
+            return h
+
+    D: int
+    n_particles: int
+
+    preprocess: eqx.nn.MLP
+    blocks: list["Transolver._Block"]
+
+    def __init__(
+        self: Self,
+        D: int,
+        in_c: int,
+        n_particles: int,
+        width: int,
+        n_blocks: int,
+        num_heads: int = 8,
+        slice_num: int = 32,
+        mlp_ratio: int = 1,
+        kernel_size: int = 3,
+        activation_f: Callable = jax.nn.gelu,
+        *,
+        key: PRNGKeyArray,
+    ) -> None:
+        """
+        Defaults follow the repo's structured mesh Model.
+
+        args:
+            D: the dimension of the space
+            in_c: number of image channels (fun_dim in the repo)
+            n_particles: number of particle positions to output
+            width: hidden width (n_hidden in the repo), divisible by num_heads
+            n_blocks: number of Transolver blocks (n_layers in the repo)
+            num_heads: number of attention heads
+            slice_num: number of slices (physical states) per head
+            mlp_ratio: hidden width of the block MLPs is mlp_ratio * width
+            kernel_size: kernel size of the slice projection convolutions
+            activation_f: activation of the MLPs
+            key: key for initialization
+        """
+        assert width % num_heads == 0, f"width {width} must be divisible by num_heads {num_heads}"
+        assert n_blocks > 0, f"n_blocks must be at least 1, got {n_blocks}"
+
+        self.D = D
+        self.n_particles = n_particles
+
+        key, subkey = random.split(key)
+        # the repo's MLP with n_layers=0: (space_dim + fun_dim) -> 2 * width -> width
+        self.preprocess = eqx.nn.MLP(D + in_c, width, 2 * width, 1, activation_f, key=subkey)
+
+        self.blocks = []
+        for i in range(n_blocks):
+            key, subkey = random.split(key)
+            out_dim = n_particles * D if i == n_blocks - 1 else None
+            self.blocks.append(
+                self._Block(
+                    D,
+                    width,
+                    num_heads,
+                    slice_num,
+                    kernel_size,
+                    mlp_ratio,
+                    activation_f,
+                    out_dim,
+                    key=subkey,
+                )
+            )
+
+    def __call__(
+        self: Self, x: Float[Array, "in_c spatial"]
+    ) -> Float[Array, "n_particles out_c D"]:
+        spatial_dims = x.shape[1:]
+        _, grid_positions = get_indices(spatial_dims)  # (spatial,D)
+        grid_positions = grid_positions.reshape(-1, self.D)  # (n_points,D)
+
+        points = x.reshape(x.shape[0], -1).T  # (n_points,in_c), same ordering as grid_positions
+        # like the repo, concatenate positions then function values
+        h = jax.vmap(self.preprocess)(jnp.concat([grid_positions, points], axis=-1))
+
+        for block in self.blocks:
+            h = block(h, spatial_dims)  # the last block outputs (n_points,n_particles * D)
+
+        # average each point's prediction of the positions over the points
+        positions = jnp.mean(h, axis=0).reshape(self.n_particles, self.D)
+
+        return positions[:, None]
+
+
 class LatentPointCloud(eqx.Module):
     D: int
     n_particles: int
@@ -1208,6 +1445,7 @@ def train_and_eval(
     verbose: int = 1,
     is_wandb: bool = False,
     wandb_project: str = "",
+    args: argparse.Namespace | None = None,
 ) -> tuple[Float[Array, ""], ...]:
     if is_wandb:
         assert wandb_project != "", "wandb_project must be provided when is_wandb=True"
@@ -1244,6 +1482,12 @@ def train_and_eval(
             is_wandb=is_wandb,
             wandb_project=wandb_project,
             model_name=model_name_extended,
+            args={
+                **vars(args),
+                "lr": lr,
+                "model_name": model_name,
+                "model_name_extended": model_name_extended,
+            },
         )
 
     train_loss = training.evaluate_loop(mapper, trained_model, train_dl)
@@ -1263,19 +1507,23 @@ def train_and_eval(
         avg_dist_pred_y = float(avg_relative_dist(mapper.map(trained_model, test_x))[0])
         avg_dist_y = float(avg_relative_dist(test_y)[0])
 
-        _, axs = plt.subplots(1, 2, figsize=(10, 5), subplot_kw={"box_aspect": 1})
-        plot_bodies(
-            axs[0],
-            D,
-            0,
-            test_y[None, 0, :, 0],
-            None,
-            None,
-            jnp.ones(n_points),
-            f"truth (mean dist {avg_dist_y:.3f})",
+        nrows, ncols = 1, 1
+        _, axs = plt.subplots(
+            nrows, ncols, figsize=(5 * ncols, 5 * nrows), subplot_kw={"box_aspect": 1}
         )
+        # plot_image(axs[0], test_x[0, 0], "input image")
+        # plot_bodies(
+        #     axs[1],
+        #     D,
+        #     0,
+        #     test_y[None, 0, :, 0],
+        #     None,
+        #     None,
+        #     jnp.ones(n_points),
+        #     f"truth (mean dist {avg_dist_y:.3f})",
+        # )
         plot_bodies(
-            axs[1],
+            axs,
             D,
             0,
             pred_y[None, :, 0],
@@ -1324,6 +1572,13 @@ def handleArgs() -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--lr-range",
+        help="benchmark model over the lr",
+        type=lambda s: tuple(float(x) for x in s.split(",")) if isinstance(s, str) else None,
+        default=None,
+    )
+
+    parser.add_argument(
         "--plot-gif",
         help="whether to plot the gif the input data",
         action=argparse.BooleanOptionalAction,
@@ -1340,7 +1595,8 @@ if __name__ == "__main__":
 
     key = random.PRNGKey(time.time_ns())
     data_dir = pathlib.Path(args.data_dir)  # don't let it be None
-    image_dir = pathlib.Path(args.image_dir)  # don't let it be None
+    image_dir = None if args.image_dir is None else pathlib.Path(args.image_dir)
+    model_dir = None if args.model_dir is None else pathlib.Path(args.model_dir)
 
     key, subkey = random.split(key)
     data = get_data(
@@ -1364,10 +1620,13 @@ if __name__ == "__main__":
     kwargs = {
         "batch_size": args.batch_size,
         "epochs": args.epochs,
+        "model_dir": model_dir,
+        "overwrite_save_model": args.overwrite_save_model,
         "verbose": args.verbose,
         "is_wandb": args.wandb,
         "wandb_project": args.wandb_project,
         "image_dir": image_dir,
+        "args": args,
     }
 
     key, *subkeys = random.split(key, num=10)
@@ -1378,7 +1637,7 @@ if __name__ == "__main__":
         #     "model": SimpleConv(
         #         args.D, 1, args.n_bodies, 64, 3, args.side_length**args.D, key=subkeys[0]
         #     ),
-        #     "lr": 3e-4,
+        #     "lr": 1e-3,  # tuned, overfits
         # },
         # # {
         # #     **kwargs,
@@ -1392,7 +1651,7 @@ if __name__ == "__main__":
         #     **kwargs,
         #     "model_name": "LRSA",
         #     "model": LowRankSpatialAttention(
-        #         args.D, 1, args.n_bodies, 64, 3, args.n_bodies, key=subkeys[2]
+        #         args.D, 1, args.n_bodies, 64, 3, n_latents=8, key=subkeys[2]
         #     ),
         #     "lr": 1e-3,
         # },
@@ -1408,7 +1667,7 @@ if __name__ == "__main__":
         #     "model": MLPOnly(
         #         args.D, 1, args.n_bodies, 64, 0, args.side_length**args.D, key=subkeys[1]
         #     ),
-        #     "lr": 1e-2,
+        #     "lr": 1e-2,  # tuned, overfits massively
         # },
         {
             **kwargs,
@@ -1416,9 +1675,23 @@ if __name__ == "__main__":
             "model": LatentPointCloud(
                 args.D, 1, args.n_bodies, 64, 2, (args.side_length,) * args.D, 32, 2, key=subkeys[1]
             ),
-            "lr": 1e-3,
+            "lr": 5e-4,  # tuned. For L=10240, use 5e-3
         },
+        # {
+        #     **kwargs,
+        #     "model_name": "Transolver",
+        #     "model": Transolver(args.D, 1, args.n_bodies, 64, 3, key=subkeys[5]),
+        #     "lr": 1e-3,  # tuned, doesn't really learn it
+        # },
     ]
+
+    if args.lr_range is not None:
+        # set the learning rates to each one in the lr_range
+        model_list_ = []
+        for lr in args.lr_range:
+            model_list_ += [{**model_kwargs, "lr": lr} for model_kwargs in model_list]
+
+        model_list = model_list_
 
     for model_kwargs in model_list:
         train_and_eval(data, **model_kwargs)
