@@ -9,6 +9,7 @@ from typing import Literal, Self
 
 import equinox as eqx
 import ginjax.geometric as geom
+import ginjax.layers
 import jax
 import jax.numpy as jnp
 import matplotlib.axes
@@ -135,7 +136,12 @@ def get_indices(
 
 
 def get_initial_bodies_cloud(
-    N: int, D: int, n_bodies: int, key: PRNGKeyArray, uniform_mass: bool, initial_velocity: bool
+    N: int,
+    D: int,
+    n_bodies: int,
+    key: PRNGKeyArray,
+    initial_mass: Literal["identical", "linspace", "uniform"],
+    initial_velocity: Literal["zero", "normal"],
 ) -> tuple[
     Int[Array, "n_bodies D"],
     Float[Array, "n_bodies D"],
@@ -151,8 +157,8 @@ def get_initial_bodies_cloud(
         D: the dimension of the space
         n_bodies: the number of bodies in the simulation
         key: key for randomness
-        uniform_mass: if true, all bodies have the same mass, otherwise they are uniform [0.5,1]
-        initial_velocity: if true, generate random velocities from a normal distribution
+        initial_mass: if true, all bodies have the same mass, otherwise they are uniform [0.5,1]
+        initial_velocity: zero initial velocity, or normal to sample from a normal distribution
 
     returns:
         the positions in D dimensions, masses, and velocities in D dimensions
@@ -168,18 +174,25 @@ def get_initial_bodies_cloud(
     indices = jnp.take_along_axis(indices.reshape(-1, D), choices, axis=0)
     positions = jnp.take_along_axis(positions.reshape(-1, D), choices, axis=0)
 
-    # generate masses where the total mass is 20
-    if uniform_mass:
-        masses = 20 * jnp.ones(n_bodies) / n_bodies  # particles equal in size
-    else:
+    total_mass = 10
+    if initial_mass == "identical":
+        masses = jnp.ones(n_bodies)
+    elif initial_mass == "linspace":
+        masses = jnp.flip(jnp.linspace(0.5, 1, n_bodies))
+    elif initial_mass == "uniform":
         masses = jnp.sort(random.uniform(subkey2, shape=(n_bodies,), minval=0.5), descending=True)
-        masses = masses * (2 / jnp.sum(masses))  # masses sum to 2
+    else:
+        raise ValueError(f"get_initial_bodies_cloud: invalid initial_mass={initial_mass}")
 
-    if initial_velocity:
+    masses = total_mass * (masses / jnp.sum(masses))
+
+    if initial_velocity == "zero":
+        velocities = jnp.zeros((n_bodies, D))
+    elif initial_velocity == "normal":
         velocities = random.normal(subkey3, shape=(n_bodies, D))
         velocities -= jnp.mean(masses[:, None] * velocities, 0) / jnp.mean(masses)
     else:
-        velocities = jnp.zeros((n_bodies, D))
+        raise ValueError(f"get_initial_bodies_cloud: invalid initial_velocity={initial_velocity}")
 
     return indices, positions, masses, velocities
 
@@ -187,12 +200,12 @@ def get_initial_bodies_cloud(
 def get_input_image(
     N: int, indices: Int[Array, "n_bodies D"], masses: Float[Array, " n_bodies"]
 ) -> Float[Array, "1 spatial"]:
+    """
+    Place each body's mass at its pixel on an (N,)*D image, for any dimension D. Bodies are sampled
+    without replacement, so no two share a pixel.
+    """
     D = indices.shape[1]
-    # likely a nice jax way of doing this, but this works
-    point_mass = jnp.zeros((N,) * D)
-    for (x, y), mass in zip(indices, masses):
-        point_mass = point_mass.at[x, y].set(mass)
-
+    point_mass = jnp.zeros((N,) * D).at[tuple(indices.T)].set(masses)
     return point_mass[None]
 
 
@@ -209,8 +222,7 @@ def compute_gravity_force(
     # along the diagonal of the first 2 elements will be the dist to itself, which should be 0
     r_vecs = bodies_pos[None] - bodies_pos[:, None]  # (n_bodies,n_bodies,D) antisymmetric
     r_cubed = jnp.sum(r_vecs**2, axis=-1, keepdims=True) + (softening**2)  # (n_bodies,n_bodies,1)
-    # r_norm = jnp.linalg.norm(r_vecs, axis=-1, keepdims=True)  # (n_bodies,n_bodies,1) symmetric
-    # r_vecs_unit = r_vecs / (r_norm + TINY)
+    r_cubed = r_cubed ** (1.5)  # square root to get the norm, then cube
 
     # (n_bodies,n_bodies,D)
     gravity_force = (G * bodies_mass[None, :, None] * r_vecs) / r_cubed
@@ -240,9 +252,7 @@ def integrate_over_time(
     pos_history = [positions]
     vel_history = [velocities]
     gravity_history = [gravity_acc]
-    t = 0.0
-    ts = [t]
-    while t < T:
+    for _ in range(round(T / dt)):
         # kick-drift-kick from https://github.com/pmocz/nbody-python/blob/master/nbody.py
         # (1/2) kick
         velocities += gravity_acc * dt / 2.0
@@ -256,19 +266,17 @@ def integrate_over_time(
         # (1/2) kick
         velocities += gravity_acc * dt / 2.0
 
-        # update time
-        t += dt
-
         pos_history.append(positions)
         vel_history.append(velocities)
         gravity_history.append(gravity_acc)
-        ts.append(t)
+
+    ts = jnp.arange(len(pos_history)) * dt
 
     return (
         jnp.stack(pos_history),
         jnp.stack(vel_history),
         jnp.stack(gravity_history),
-        jnp.stack(ts),
+        ts,
     )
 
 
@@ -286,16 +294,14 @@ class NBodyDataset(Dataset):
         N: int,
         n_samples: int,
         n_bodies: int,
-        uniform_mass: bool,
-        initial_velocity: bool,
+        initial_mass: Literal["identical", "linspace", "uniform"],
+        initial_velocity: Literal["zero", "normal"],
         dt: float,
         T: float,
         key: PRNGKeyArray,
         image_dir: pathlib.Path | None = None,
     ) -> None:
-        uniform_mass_str = "unif-mass" if uniform_mass else "no-unif-mass"
-        initial_velocity_str = "initial-velocity" if initial_velocity else "no-initial-velocity"
-        data_name = f"{D}D_L{n_samples}_N{N}_nbodies{n_bodies}_{uniform_mass_str}_{initial_velocity_str}_dt{dt}_T{T}"
+        data_name = f"{D}D_L{n_samples}_N{N}_nbodies{n_bodies}_{initial_mass}-mass_{initial_velocity}-velocity_dt{dt}_T{T}"
         file_path = root / data_type / f"{data_name}.npy"
         (root / data_type).mkdir(exist_ok=True)  # construct train/val/test dir if its missing
 
@@ -310,7 +316,7 @@ class NBodyDataset(Dataset):
         else:
             indices, initial_positions, masses, initial_velocities = eqx.filter_vmap(
                 get_initial_bodies_cloud
-            )(N, D, n_bodies, random.split(key, num=n_samples), uniform_mass, initial_velocity)
+            )(N, D, n_bodies, random.split(key, num=n_samples), initial_mass, initial_velocity)
 
             # (n_samples, timesteps, n_bodies, tensor)
             positions, velocities, gravity_accs, ts = eqx.filter_vmap(integrate_over_time)(
@@ -370,8 +376,8 @@ def get_data(
     n_train: int,
     n_val: int,
     n_test: int,
-    uniform_mass: bool,
-    initial_velocity: bool,
+    initial_mass: Literal["identical", "linspace", "uniform"],
+    initial_velocity: Literal["zero", "normal"],
     key: PRNGKeyArray,
     batch_size: int,
     image_dir: pathlib.Path | None,
@@ -385,7 +391,7 @@ def get_data(
         N,
         n_train,
         n_bodies,
-        uniform_mass,
+        initial_mass,
         initial_velocity,
         dt,
         T,
@@ -394,11 +400,11 @@ def get_data(
     )
 
     val_dataset = NBodyDataset(
-        data_dir, "val", D, N, n_val, n_bodies, uniform_mass, initial_velocity, dt, T, subkey2
+        data_dir, "val", D, N, n_val, n_bodies, initial_mass, initial_velocity, dt, T, subkey2
     )
 
     test_dataset = NBodyDataset(
-        data_dir, "test", D, N, n_test, n_bodies, uniform_mass, initial_velocity, dt, T, subkey3
+        data_dir, "test", D, N, n_test, n_bodies, initial_mass, initial_velocity, dt, T, subkey3
     )
     # TODO: no normalization?
 
@@ -963,21 +969,20 @@ class FullAttention(eqx.Module):
     ) -> Float[Array, "n_particles out_c D"]:
         spatial_dims = x.shape[1:]
         _, grid_positions = get_indices(spatial_dims)  # (spatial,D)
-        grid_positions = grid_positions.reshape(-1, self.D)  # (n_points,D)
+        grid_positions = grid_positions.reshape(-1, self.D)  # (spatial_flat,D)
 
-        # offsets between every query pixel i and key pixel j, (n_points,n_points,D)
+        # offsets between every query pixel i and key pixel j, (spatial_flat,spatial_flat,D)
         rel_pos = grid_positions[:, None] - grid_positions[None]
 
-        tokens = x.reshape(x.shape[0], -1).T  # (n_points,in_c), same ordering as grid_positions
-        h = jax.vmap(self.embed)(tokens)  # (n_points,width)
+        tokens = x.reshape(x.shape[0], -1).T  # (spatial_flat,in_c), same ordering as grid_positions
+        h = jax.vmap(self.embed)(tokens)  # (spatial_flat,width)
 
         for block in self.blocks:
             h = block(h, rel_pos)
 
-        logits = jax.vmap(self.out_logits)(jax.vmap(self.out_norm)(h))  # (n_points,n_particles)
+        logits = jax.vmap(self.out_logits)(jax.vmap(self.out_norm)(h))  # (spatial_flat,n_particles)
         density = jax.nn.softmax(logits, axis=0)  # each particle's density over the pixels
         positions = density.T @ grid_positions  # (n_particles,D)
-
         return positions[:, None]
 
 
@@ -1209,13 +1214,13 @@ class Transolver(eqx.Module):
         return positions[:, None]
 
 
-class LatentPointCloud(eqx.Module):
+class CNNDensity(eqx.Module):
     D: int
     n_particles: int
     activation_f: Callable
 
     conv_layers: list[eqx.nn.Conv]
-    connecter_layers: list[eqx.nn.Linear]
+    norm_layers: list[eqx.nn.LayerNorm]
 
     def __init__(
         self: Self,
@@ -1224,9 +1229,6 @@ class LatentPointCloud(eqx.Module):
         n_particles: int,
         conv_width: int,
         n_hidden_conv: int,
-        spatial_dims: Sequence[int],
-        connecter_width: int,
-        n_hidden_connecter: int,
         kernel_size: int | Sequence[int] = 3,
         activation_f: Callable = jax.nn.gelu,
         *,
@@ -1237,100 +1239,131 @@ class LatentPointCloud(eqx.Module):
         self.activation_f = activation_f
 
         key, subkey = random.split(key)
-        layer_widths = [image_c] + [conv_width] * n_hidden_conv
+        assert n_hidden_conv >= 1
+        layer_widths = [image_c] + [conv_width] * n_hidden_conv + [n_particles]
         self.conv_layers = []
-        for i in range(len(layer_widths) - 1):
+        self.norm_layers = []
+        for i in range(len(layer_widths) - 2):
             in_c, out_c = layer_widths[i : i + 2]
             key, subkey = random.split(key)
             self.conv_layers.append(
                 eqx.nn.Conv(D, in_c, out_c, kernel_size, padding="SAME", key=subkey)
             )
+            self.norm_layers.append(eqx.nn.LayerNorm(out_c))
 
-        last_c = layer_widths[-1]
-        spatial_size = math.prod(spatial_dims)
-        in_c = math.comb(spatial_size, 2) + spatial_size + spatial_size * last_c
-        layer_widths = (
-            [in_c] + [connecter_width] * n_hidden_connecter + [spatial_size * n_particles]
+        key, subkey = random.split(key)
+        in_c, out_c = layer_widths[-2:]
+        self.conv_layers.append(
+            eqx.nn.Conv(D, in_c, out_c, kernel_size, padding="SAME", key=subkey)
         )
-        self.connecter_layers = []
-        for i in range(len(layer_widths) - 1):
-            in_c, out_c = layer_widths[i : i + 2]
-            key, subkey = random.split(key)
-            self.connecter_layers.append(eqx.nn.Linear(in_c, out_c, key=subkey))
-
-    def getShiftA(
-        self: Self, img_data: Float[Array, " spatial"]
-    ) -> tuple[Float[Array, " D"], Float[Array, "D D"]]:
-        spatial_dims = img_data.shape
-        assert spatial_dims == (spatial_dims[0],) * self.D  # does it still need to be square?
-        _, positions = get_indices(spatial_dims)  # (spatial,D)
-
-        topk = self.D + 1
-        # topk indices on the flattened image
-        topk_pixel_idxs = jnp.argsort(img_data.ravel(), descending=True)[:topk]
-
-        # topk indices as vectors on the d-dimensional image.
-        topk_indices = positions.reshape(-1, self.D)[topk_pixel_idxs]  # (topk,D)
-
-        assert topk_indices.shape == (topk, self.D)
-
-        shift = topk_indices[0]  # (D,)
-        A = topk_indices[1:].T  # (topk-1,D) -> (D,topk-1)
-
-        return shift, A
-
-    def shiftQR(
-        self: Self, img_data: Float[Array, " spatial"]
-    ) -> tuple[Float[Array, " D"], Float[Array, "D D"], Float[Array, "D D"]]:
-        shift, A = self.getShiftA(img_data)
-
-        A_minus_shift = A - shift[:, None]
-
-        Q, R = jnp.linalg.qr(A_minus_shift)
-
-        # set the diagonal to all positive
-        sign_adjustment = jnp.diag(jnp.sign(jnp.diag(R)))
-        Q = Q @ sign_adjustment
-        R = sign_adjustment @ R
-
-        return shift, Q, R
 
     def __call__(
         self: Self, x: Float[Array, "in_c spatial"]
     ) -> Float[Array, "n_particles channels D"]:
-        # calculate at the beginning so argsort doesn't enter into the optimization
-        shift, Q, _ = self.shiftQR(x[0])
+        spatial_dims = x.shape[1:]
+        assert spatial_dims == (spatial_dims[0],) * self.D, "spatial dims must be square"
 
         # pass it through the conv layers
-        for layer in self.conv_layers[:-1]:
-            x = self.activation_f(layer(x))
+        for conv, norm in zip(self.conv_layers[:-1], self.norm_layers):
+            x = self.activation_f(conv(x))
+            x = jax.vmap(norm)(x.reshape(len(x), -1).T).T.reshape(x.shape)
 
         x = self.conv_layers[-1](x)
+        assert x.shape == (self.n_particles,) + spatial_dims
+        x = x.reshape(len(x), -1)  # (n_particles,spatial) -> (n_particles,spatial_flat)
 
+        # normalize it to a density, it adds to 1
+        density = jax.nn.softmax(x, axis=1)  # (n_particles,spatial_flat)
+        positions = get_indices(spatial_dims)[1].reshape(-1, self.D)  # (spatial_flat,D)
+        particles = density @ positions  # (n_particles,D)
+
+        return particles[:, None]
+
+
+class EquivCNNDensity(eqx.Module):
+    D: int
+    n_particles: int
+
+    class TransformerLayerNorm(eqx.Module):
+        width: int
+        layer_norm: eqx.nn.LayerNorm
+
+        def __init__(self: Self, width: int) -> None:
+            self.width = width
+            self.layer_norm = eqx.nn.LayerNorm(width)
+
+        def __call__(self: Self, x_multi_image: geom.MultiImage) -> geom.MultiImage:
+            x = x_multi_image[((), 0)].reshape(self.width, -1).T  # (spatial_flat,width)
+            # (width,spatial)
+            x = jax.vmap(self.layer_norm)(x).T.reshape(
+                (self.width,) + x_multi_image.get_spatial_dims()
+            )
+            return geom.MultiImage({((), 0): x}, x_multi_image.D, x_multi_image.is_torus)
+
+    layers: list[
+        ginjax.layers.ConvContract | ginjax.layers.VectorNeuronNonlinear | TransformerLayerNorm
+    ]
+
+    def __init__(
+        self: Self,
+        D: int,
+        image_c: int,
+        n_particles: int,
+        conv_width: int,
+        n_hidden_conv: int,
+        conv_filters: geom.MultiImage,
+        activation_f: Callable = jax.nn.gelu,
+        *,
+        key: PRNGKeyArray,
+    ) -> None:
+        self.D = D
+        self.n_particles = n_particles
+
+        in_keys = geom.Signature(((((), 0), image_c),))
+        mid_keys = geom.Signature(((((), 0), conv_width),))
+        out_keys = geom.Signature(((((), 0), n_particles),))
+
+        assert n_hidden_conv >= 1
+        sig_sequence = [in_keys] + [mid_keys] * n_hidden_conv + [out_keys]
+
+        self.layers = []
+        for i in range(len(sig_sequence) - 2):
+            in_sig, out_sig = sig_sequence[i : i + 2]
+
+            key, subkey1, subkey2 = random.split(key, num=3)
+            self.layers.append(
+                ginjax.layers.ConvContract(in_sig, out_sig, conv_filters, key=subkey1)
+            )
+            self.layers.append(
+                ginjax.layers.VectorNeuronNonlinear(mid_keys, D, activation_f, key=subkey2)
+            )
+            self.layers.append(self.TransformerLayerNorm(conv_width))
+
+        key, subkey = random.split(key)
+        in_sig, out_sig = sig_sequence[-2:]
+        self.layers.append(ginjax.layers.ConvContract(in_sig, out_sig, conv_filters, key=subkey))
+
+    def __call__(
+        self: Self, x: Float[Array, "in_c spatial"]
+    ) -> Float[Array, "n_particles channels D"]:
         spatial_dims = x.shape[1:]
-        x = x.reshape(x.shape[0], -1)  # (channels,spatial) -> (channels,spatial_flat)
 
-        # rotate then translate
-        _, positions = get_indices(spatial_dims)  # centered positions. (spatial,D)
-        positions = positions.reshape(-1, self.D)  # (spatial_flat,D)
-        canon_positions = (Q @ positions.T).T - shift[None]  # TODO: do I need to shift/rotate back?
-        n_points = len(canon_positions)
+        x_multi_image = geom.MultiImage({((), 0): x}, self.D, is_torus=False)
 
-        dots = canon_positions @ canon_positions.T  # (spatial_flat,spatial_flat)
-        dots = dots[jnp.triu_indices(n_points)].reshape(-1)  # (n_points choose 2,)
+        # pass it through the conv layers
+        for layer in self.layers:
+            x_multi_image = layer(x_multi_image)
 
-        x = jnp.concat([dots, x.ravel()])
+        x = x_multi_image[((), 0)]  # (n_particles,spatial)
+        assert x.shape == (self.n_particles,) + spatial_dims
+        x = x.reshape(len(x), -1)  # (n_particles,spatial) -> (n_particles,spatial_flat)
 
-        for layer in self.connecter_layers[:-1]:
-            x = self.activation_f(layer(x))
+        # normalize it to a density, it adds to 1
+        density = jax.nn.softmax(x, axis=1)  # (n_particles,spatial_flat)
+        positions = get_indices(spatial_dims)[1].reshape(-1, self.D)  # (spatial_flat,D)
+        particles = density @ positions  # (n_particles,D)
 
-        coeffs = self.connecter_layers[-1](x).reshape(self.n_particles, n_points)
-        # scalars are universal setup
-        coeffs = coeffs / (jnp.sum(coeffs, axis=1, keepdims=True) + 1e-5)  # (n_particles,n_points)
-        out = jnp.sum(coeffs[..., None] * canon_positions[None], axis=1)  # (n_particles,D)
-        # out = jnp.sum(coeffs[..., None] * positions[None], axis=1)  # (n_particles,D)
-
-        return out[:, None]
+        return particles[:, None]
 
 
 def avg_relative_dist(positions: Float[Array, "batch n_particles 1 D"]) -> Float[Array, " batch"]:
@@ -1367,7 +1400,7 @@ def train_and_eval(
     # mapper = AggregateMapper(MSE())
 
     model_name_extended = f"{model_name}_L{len(train_dl.dataset)}_e{epochs}"
-    print(f"{model_name_extended} params: {count_params(model):,}")
+    print(f"{model_name_extended} (lr:{lr:.0e}) params: {count_params(model):,}")
 
     model_path = model_dir / f"{model_name_extended}.eqx" if model_dir else None
     if model_path and model_path.is_file() and not overwrite_save_model:
@@ -1433,7 +1466,7 @@ def train_and_eval(
             f"truth (mean dist {avg_dist_y:.3f})",
         )
         plot_bodies(
-            axs,
+            axs[2],
             D,
             0,
             pred_y[None, :, 0],
@@ -1469,16 +1502,19 @@ def handleArgs() -> argparse.Namespace:
         "--total-time", help="total time for the simulation to run", type=float, default=10
     )
     parser.add_argument(
-        "--uniform-mass",
-        help="use uniform masses",
-        action=argparse.BooleanOptionalAction,
-        default=True,
+        "--initial-mass",
+        help="What the set the initial masses to, in all cases they sum to 2. Identical sets all "
+        "masses equal, linspace sets them to a fixed ratio, and uniform samples them from a "
+        "uniform distribution. Default to uniform.",
+        choices=["identical", "linspace", "uniform"],
+        default="uniform",
     )
     parser.add_argument(
         "--initial-velocity",
-        help="if true, give the bodies initial velocities",
-        action=argparse.BooleanOptionalAction,
-        default=False,
+        help="what to set the initial velocities to, either zero or normal for sampled from a "
+        "normal distribution. Default to zero.",
+        choices=["zero", "normal"],
+        default="zero",
     )
 
     parser.add_argument(
@@ -1503,6 +1539,12 @@ def handleArgs() -> argparse.Namespace:
 if __name__ == "__main__":
     args = handleArgs()
 
+    if (args.lr_range is not None and len(args.lr_range) > 1) and args.model_dir is not None:
+        raise ValueError(
+            "args: --lr-range and --model-dir both in use, saved models do not save per lr but are "
+            "overwritten."
+        )
+
     key = random.PRNGKey(time.time_ns())
     data_dir = pathlib.Path(args.data_dir)  # don't let it be None
     image_dir = None if args.image_dir is None else pathlib.Path(args.image_dir)
@@ -1519,7 +1561,7 @@ if __name__ == "__main__":
         args.n_train,
         args.n_val,
         args.n_test,
-        args.uniform_mass,
+        args.initial_mass,
         args.initial_velocity,
         subkey,
         args.batch_size,
@@ -1539,52 +1581,63 @@ if __name__ == "__main__":
         "args": args,
     }
 
+    operators = geom.make_all_operators(args.D)
+    conv_filters = geom.get_invariant_filters(
+        [1], [0], [0], args.D, operators, scale=geom.FilterScaling.ONE
+    )
+
     key, *subkeys = random.split(key, num=10)
     model_list = [
+        # {
+        #     **kwargs,
+        #     "model_name": "simple_conv",
+        #     "model": SimpleConv(
+        #         args.D, 1, args.n_bodies, 64, 3, args.side_length**args.D, key=subkeys[0]
+        #     ),
+        #     "lr": 1e-3,  # tuned, overfits
+        # },
+        # {
+        #     **kwargs,
+        #     "model_name": "LRSA",
+        #     "model": LowRankSpatialAttention(
+        #         args.D, 1, args.n_bodies, 64, 3, n_latents=8, key=subkeys[2]
+        #     ),
+        #     "lr": 1e-3,
+        # },
+        # {
+        #     **kwargs,
+        #     "model_name": "FullAttention",
+        #     "model": FullAttention(args.D, 1, args.n_bodies, 64, 3, key=subkeys[3]),
+        #     "lr": 1e-3,
+        # },
+        # {
+        #     **kwargs,
+        #     "model_name": "mlp_only",
+        #     "model": MLPOnly(
+        #         args.D, 1, args.n_bodies, 64, 0, args.side_length**args.D, key=subkeys[1]
+        #     ),
+        #     "lr": 1e-2,  # tuned, overfits massively
+        # },
         {
             **kwargs,
-            "model_name": "simple_conv",
-            "model": SimpleConv(
-                args.D, 1, args.n_bodies, 64, 3, args.side_length**args.D, key=subkeys[0]
+            "model_name": "CNNDensity",
+            "model": CNNDensity(
+                args.D, 1, args.n_bodies, 64, n_hidden_conv=1, kernel_size=1, key=subkeys[1]
             ),
-            "lr": 1e-3,  # tuned, overfits
+            "lr": 5e-2,  # tuned.
         },
         {
             **kwargs,
-            "model_name": "LRSA",
-            "model": LowRankSpatialAttention(
-                args.D, 1, args.n_bodies, 64, 3, n_latents=8, key=subkeys[2]
-            ),
-            "lr": 1e-3,
+            "model_name": "EquivCNNDensity",
+            "model": EquivCNNDensity(args.D, 1, args.n_bodies, 64, 1, conv_filters, key=subkeys[2]),
+            "lr": 5e-2,
         },
-        {
-            **kwargs,
-            "model_name": "FullAttention",
-            "model": FullAttention(args.D, 1, args.n_bodies, 64, 3, key=subkeys[3]),
-            "lr": 1e-3,
-        },
-        {
-            **kwargs,
-            "model_name": "mlp_only",
-            "model": MLPOnly(
-                args.D, 1, args.n_bodies, 64, 0, args.side_length**args.D, key=subkeys[1]
-            ),
-            "lr": 1e-2,  # tuned, overfits massively
-        },
-        {
-            **kwargs,
-            "model_name": "LatentPointCloud",
-            "model": LatentPointCloud(
-                args.D, 1, args.n_bodies, 64, 2, (args.side_length,) * args.D, 32, 2, key=subkeys[1]
-            ),
-            "lr": 5e-4,  # tuned. For L=10240, use 5e-3
-        },
-        {
-            **kwargs,
-            "model_name": "Transolver",
-            "model": Transolver(args.D, 1, args.n_bodies, 64, 3, key=subkeys[5]),
-            "lr": 1e-3,  # tuned, doesn't really learn it
-        },
+        # {
+        #     **kwargs,
+        #     "model_name": "Transolver",
+        #     "model": Transolver(args.D, 1, args.n_bodies, 64, 3, key=subkeys[5]),
+        #     "lr": 1e-3,  # tuned, doesn't really learn it
+        # },
     ]
 
     if args.lr_range is not None:
