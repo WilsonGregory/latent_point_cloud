@@ -10,7 +10,9 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import optax
-from jaxtyping import Array, Float
+import torch
+from jax import random
+from jaxtyping import Array, Float, PRNGKeyArray, PyTree
 from torch.utils.data import DataLoader
 
 import wandb
@@ -51,6 +53,55 @@ def load(filename: pathlib.Path, model: eqx.Module) -> tuple[eqx.Module, dict]:
 
 
 # ~~~~~~~~~~~~~~~~~~~~~~ Training Functions ~~~~~~~~~~~~~~~~~~~~~~
+
+
+def count_params(
+    model: eqx.Module,
+    example_x: PyTree[Array],
+    key: PRNGKeyArray,
+) -> int:
+    """
+    Count the parameters that actually affect the model's output, using a gradient. This matches
+    what train updates (eqx.filter_value_and_grad over the floating point arrays), but leaves out
+    entries whose gradient is zero: arrays wrapped in jax.lax.stop_gradient (such as ginjax's fixed
+    invariant filters), arrays that are never used, and unused entries of used arrays (such as
+    decoder outputs that are sliced away).
+
+    The gradient is of <cotangent, model(x)> for a random input x and random cotangent, so a used
+    parameter's gradient is exactly zero only by coincidence. That coincidence is possible with
+    input-dependent flat regions (ReLU, max, argmax), but not with smooth activations like gelu.
+
+    args:
+        model: the model, called as model(x)
+        example_x: a single unbatched input, either one array or a pytree of arrays (such as a
+            tuple of an image and a time). Only its structure and shapes are used: every array is
+            replaced by standard normal values, so integer-valued inputs (such as indices) are not
+            supported.
+        key: key for the random input and cotangent
+
+    returns:
+        the number of parameter entries with a nonzero gradient
+    """
+    x_key, cotangent_key = random.split(key)
+
+    # random input with the same structure and shapes as example_x
+    leaves, treedef = jax.tree_util.tree_flatten(example_x)
+    leaf_keys = random.split(x_key, len(leaves))
+    x = jax.tree_util.tree_unflatten(
+        treedef, [random.normal(k, jnp.shape(leaf)) for k, leaf in zip(leaf_keys, leaves)]
+    )
+
+    def inner_product(model: eqx.Module, x: PyTree[Float[Array, "..."]]) -> Float[Array, ""]:
+        assert callable(model)
+        out = model(x)
+        return jnp.sum(out * random.normal(cotangent_key, out.shape))
+
+    # filter_grad differentiates with respect to the floating point arrays of the model, the same
+    # arrays train updates. Every other leaf of the returned gradient tree is None, which
+    # tree_leaves skips.
+    grads = eqx.filter_grad(inner_product)(model, x)
+
+    return sum(int(jnp.count_nonzero(g)) for g in jax.tree_util.tree_leaves(grads))
 
 
 class Loss(ABC):
@@ -122,8 +173,21 @@ class Mapper:
         return squeeze_outputs
 
 
+def tensor_to_jax(
+    tensor: PyTree[Float[torch.Tensor, "batch ..."]], n_devices: int | None = None
+) -> PyTree[Float[Array, "gpu batch_per_gpu ..."]]:
+    arr = jax.tree_util.tree_map(lambda t: jnp.array(t.numpy()), tensor)  # convert to jax arrays
+
+    n_devices = len(jax.devices()) if n_devices is None else n_devices
+    split = lambda a: a.reshape((n_devices, len(a) // n_devices) + a.shape[1:])
+    return jax.tree_util.tree_map(split, arr)  # reshape to (gpu, batch_per_gpu, ...)
+
+
 def evaluate(
-    model: eqx.Module, mapper: Mapper, x: Float[Array, "channels spatial"], y: Float[Array, "..."]
+    model: eqx.Module,
+    mapper: Mapper,
+    x: PyTree[Float[Array, "gpus batch_per_gpu ..."]],
+    y: PyTree[Float[Array, "gpus batch_per_gpu ..."]],
 ) -> Float[Array, ""]:
     """
     Evaluate the model using the mapper on the input data x and output data y. This pmaps over
@@ -138,11 +202,6 @@ def evaluate(
     Returns:
         Average loss over the entire input data.
     """
-    # TODO: do we want to do this here?
-    devices = jax.devices()
-    x = x.reshape((len(devices), len(x) // len(devices)) + x.shape[1:])
-    y = y.reshape((len(devices), len(y) // len(devices)) + y.shape[1:])
-
     inference_model = eqx.nn.inference_mode(model)
     compute_loss_pmap = eqx.filter_pmap(mapper, axis_name="pmap_batch", in_axes=(None, 0, 0))
     loss = compute_loss_pmap(inference_model, x, y)
@@ -163,12 +222,7 @@ def evaluate_loop(mapper: Mapper, model: eqx.Module, dataloader: DataLoader) -> 
     Returns:
         Average loss over the entire dataloader of minibatches.
     """
-    losses = []
-    for x_batch, y_batch in dataloader:
-        x_batch = x_batch.numpy()  # assume that dataloader returns tensors
-        y_batch = y_batch.numpy()
-        losses.append(evaluate(model, mapper, x_batch, y_batch))
-
+    losses = [evaluate(model, mapper, tensor_to_jax(x), tensor_to_jax(y)) for x, y in dataloader]
     return jnp.mean(jnp.stack(losses, axis=0), axis=0)
 
 
@@ -177,8 +231,8 @@ def train_step(
     model: eqx.Module,
     optim: optax.GradientTransformation,
     opt_state: Any,
-    x: Float[Array, "batch channels spatial"],
-    y: Float[Array, "batch channels ..."],
+    x: PyTree[Float[Array, "gpus batch_per_gpu ..."]],
+    y: PyTree[Float[Array, "gpus batch_per_gpu ..."]],
 ) -> tuple[eqx.Module, Any, Float[Array, ""]]:
     """
     Perform one step and gradient update of the model. Uses filter_pmap to use multiple gpus.
@@ -194,11 +248,6 @@ def train_step(
     returns:
         model, opt_state, loss_value
     """
-    # TODO: do we want to do this here?
-    devices = jax.devices()
-    x = x.reshape((len(devices), len(x) // len(devices)) + x.shape[1:])
-    y = y.reshape((len(devices), len(y) // len(devices)) + y.shape[1:])
-
     # NOTE: do not `jit` over `pmap` see (https://github.com/google/jax/issues/2926)
     loss_grad = eqx.filter_value_and_grad(mapper)
     compute_loss_pmap = eqx.filter_pmap(loss_grad, axis_name="pmap_batch", in_axes=(None, 0, 0))
@@ -206,7 +255,7 @@ def train_step(
     loss = jnp.mean(loss, axis=0)
 
     get_weights = lambda m: jax.tree_util.tree_leaves(m, is_leaf=eqx.is_array)
-    new_grad_arrays = [jnp.mean(x, axis=0) for x in get_weights(grads)]
+    new_grad_arrays = [jnp.mean(w, axis=0) for w in get_weights(grads)]
     grads = eqx.tree_at(get_weights, grads, new_grad_arrays)
 
     updates, opt_state = optim.update(grads, opt_state, model)
@@ -225,10 +274,10 @@ def train_loop(
     Run through the train_dataloader once, running train step on each mini-batch.
     """
     epoch_loss = []
-    for x, y in train_dataloader:
-        x = x.numpy()  # assuming that train_dataloader returns tensors
-        y = y.numpy()
-        model, opt_state, loss_value = train_step(mapper, model, optimizer, opt_state, x, y)
+    for x_batch, y_batch in train_dataloader:
+        model, opt_state, loss_value = train_step(
+            mapper, model, optimizer, opt_state, tensor_to_jax(x_batch), tensor_to_jax(y_batch)
+        )
         epoch_loss.append(loss_value)
 
     return model, opt_state, jnp.mean(jnp.stack(epoch_loss))
