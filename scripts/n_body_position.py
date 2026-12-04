@@ -1038,7 +1038,6 @@ def train_and_eval(
     assert isinstance(train_dl.dataset, NBodyDataset)
 
     mapper = training.Mapper(MSE())
-    # mapper = AggregateMapper(MSE())
 
     model_name_extended = f"{model_name}_L{len(train_dl.dataset)}_e{epochs}"
 

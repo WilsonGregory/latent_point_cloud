@@ -307,6 +307,7 @@ def train_and_eval(
     model_dir: pathlib.Path | None = None,
     overwrite_save_model: bool = False,
     image_dir: pathlib.Path | None = None,
+    plot_gif: bool = False,
     verbose: int = 1,
     is_wandb: bool = False,
     wandb_project: str = "",
@@ -377,21 +378,6 @@ def train_and_eval(
             jax.vmap(trained_model.predict_particles)
         )(test_x)
 
-        print(test_x[1][0, 0])
-        print("masses")
-        print(pred_masses[0, 0])
-        print(test_dl.dataset.masses[0])
-
-        print("last positions")
-        print(pred_positions[0, 0, -1])
-        print(test_y[0, 0])
-
-        print("velocities")
-        print(pred_velocities[0, 0, 0])
-
-        print("accelerations")
-        print(pred_accelerations[0, 0, 0])
-
         nrows, ncols = 1, 3
         _, axs = plt.subplots(
             nrows, ncols, figsize=(5 * ncols, 5 * nrows), subplot_kw={"box_aspect": 1}
@@ -415,16 +401,16 @@ def train_and_eval(
         plt.savefig(image_dir / f"{model_name}_sample_out.png")
         plt.close()
 
-        # plot gif
-        n_body.plot_pos(
-            image_dir,
-            model_name,
-            pred_masses[0, 0],
-            pred_positions[0, 0],
-            pred_velocities[0, 0],
-            pred_accelerations[0, 0],
-            jnp.arange(len(pred_positions[0, 0])) * trained_model.dt,
-        )
+        if plot_gif:
+            n_body.plot_pos(
+                image_dir,
+                model_name,
+                pred_masses[0, 0],
+                pred_positions[0, 0],
+                pred_velocities[0, 0],
+                pred_accelerations[0, 0],
+                jnp.arange(len(pred_positions[0, 0])) * trained_model.dt,
+            )
 
     return train_loss, val_loss, test_loss
 
@@ -530,6 +516,7 @@ if __name__ == "__main__":
         "is_wandb": args.wandb,
         "wandb_project": args.wandb_project,
         "image_dir": image_dir,
+        "plot_gif": args.plot_gif,
         "args": args,
     }
 
