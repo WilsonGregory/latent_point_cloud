@@ -1,7 +1,5 @@
 import argparse
-import itertools as it
 import math
-import os
 import pathlib
 import time
 from collections.abc import Callable, Sequence
@@ -12,272 +10,15 @@ import ginjax.geometric as geom
 import ginjax.layers
 import jax
 import jax.numpy as jnp
-import matplotlib.axes
 import matplotlib.pyplot as plt
 import numpy as np
 import optax
 from jax import random
-from jaxtyping import Array, Float, Int, PRNGKeyArray
-from matplotlib.collections import LineCollection
-from PIL import Image
+from jaxtyping import Array, Float, PRNGKeyArray
 from torch.utils.data import DataLoader, Dataset
 
 from latent_point_cloud import training, utils
-
-G = 1  # the gravitational constant. These are not in actual units yet, so we can use 1.
-TINY = 1e-5  # avoid divide by 0 issues
-LETTERS = "abcdefghijklmnopqrstuvxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-
-# PLOTTING
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-
-def plot_image(
-    ax: matplotlib.axes.Axes | None,
-    img_data: Float[Array, " spatial"],
-    title: str,
-) -> None:
-    geom.GeometricImage(img_data, 0, img_data.ndim).plot(ax, title, colorbar=True)
-
-
-def plot_bodies(
-    ax: matplotlib.axes.Axes | None,
-    D: int,
-    step: int,
-    positions: Float[Array, "timesteps n_points D"],
-    velocities: Float[Array, "timesteps n_points D"] | None,
-    accs: Float[Array, "timesteps n_points D"] | None,
-    masses: Float[Array, " n_points"],
-    title: str,
-) -> None:
-    if ax is None:
-        ax = plt.subplot(1, 1, 1)
-        assert isinstance(ax, matplotlib.axes.Axes)
-
-    current_pos = positions[step]
-    ax.scatter(current_pos[..., 0], current_pos[..., 1], s=masses * 30, alpha=0.8)
-    if velocities is not None:
-        for one_pos, vel in zip(current_pos, velocities[step]):  # loop over n_bodies
-            ax.annotate("", xytext=one_pos, xy=one_pos + vel, arrowprops={"arrowstyle": "->"})
-
-    if accs is not None:
-        for one_pos, force in zip(current_pos, accs[step]):  # loop over n_bodies
-            ax.annotate("", xytext=one_pos, xy=one_pos + force, arrowprops={"arrowstyle": "->"})
-
-    if step > 0:
-        begin = max(0, step - 200)
-        start_increments = positions[begin:step].reshape((-1, D))
-        stop_increments = positions[begin + 1 : (step + 1)].reshape((-1, D))
-        increments = [[start, stop] for start, stop in zip(start_increments, stop_increments)]
-        lc = LineCollection(increments, alpha=0.5, linewidth=2, color="red")
-        ax.add_collection(lc)
-
-    ax.set_title(title)
-    extent = float(jnp.max(jnp.abs(positions))) * 1.1  # 10% increase on the extent bounds
-    ax.set_xlim(-extent, extent)
-    ax.set_ylim(-extent, extent)
-
-
-def plot_pos(
-    image_dir: pathlib.Path,
-    data_name: str,
-    positions: Float[Array, "timestep n_bodies D"],
-    velocities: Float[Array, "timestep n_bodies D"],
-    gravity_accs: Float[Array, "timestep n_bodies D"],
-    ts: Float[Array, " timestep"],
-    masses: Float[Array, " n_bodies"],
-) -> None:
-    D = positions.shape[-1]
-
-    for step in range(len(positions)):
-        plot_bodies(None, D, step, positions, velocities, gravity_accs, masses, f"t={ts[step]:.3f}")
-        plt.savefig(image_dir / f"gravity_step{step}.png")
-        plt.close()
-
-    images = []
-    frame_images = [x for x in os.listdir(image_dir) if "gravity_step" in x]
-    for file_name in sorted(
-        frame_images,
-        key=lambda x: int(x[x.rfind("gravity_step") + len("gravity_step") : x.rfind(".png")]),
-    ):
-        images.append(Image.open(image_dir / file_name))
-        os.remove(image_dir / file_name)
-
-    # 2. Save as an animated GIF
-    images[0].save(
-        image_dir / f"{data_name}_animation.gif",
-        save_all=True,  # Ensures all frames are included, not just the first one
-        append_images=images[1:],  # Appends the rest of the frames
-        duration=40,  # Duration of each frame in milliseconds (e.g., 200ms = 5 FPS)
-        loop=0,  # 0 means infinite loop; omit or change for specific iterations
-    )
-
-
-# DATA GENERATION
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-
-def get_indices(
-    spatial_dims: tuple[int, ...],
-) -> tuple[Int[Array, "spatial D"], Float[Array, "spatial D"]]:
-    D = len(spatial_dims)
-    if spatial_dims != (spatial_dims[0],) * D:
-        raise NotImplementedError(f"get_indices: spatial_dims must be square, got {spatial_dims}")
-
-    spatial_range = [jnp.arange(N) for N in spatial_dims]
-    indices = jnp.stack(jnp.meshgrid(*spatial_range, indexing="ij"), axis=-1)
-
-    spatial_linspace = [jnp.linspace(-1, 1, num=N) for N in spatial_dims]
-    positions = jnp.stack(jnp.meshgrid(*spatial_linspace, indexing="ij"), axis=-1)
-    # indices and positions need to use the same indexing so that rotations work properly.
-    # But then when they are plotted (especially if using imshow), you need to make sure to swap
-    # everything properly.
-    return indices, positions
-
-
-def get_initial_bodies_cloud(
-    N: int,
-    D: int,
-    n_bodies: int,
-    key: PRNGKeyArray,
-    initial_mass: Literal["identical", "linspace", "uniform"],
-    initial_velocity: Literal["zero", "normal"],
-) -> tuple[
-    Int[Array, "n_bodies D"],
-    Float[Array, "n_bodies D"],
-    Float[Array, " n_bodies"],
-    Float[Array, "n_bodies D"],
-]:
-    """
-    Generate the masses, positions, and initial velocities for n_bodies. If uniform_mass is false,
-    the masses are sorted from highest mass to lowest mass.
-
-    args:
-        N: the size of the image to place them in.
-        D: the dimension of the space
-        n_bodies: the number of bodies in the simulation
-        key: key for randomness
-        initial_mass: if true, all bodies have the same mass, otherwise they are uniform [0.5,1]
-        initial_velocity: zero initial velocity, or normal to sample from a normal distribution
-
-    returns:
-        the positions in D dimensions, masses, and velocities in D dimensions
-    """
-    if (N % 2) != 0:
-        raise ValueError(f"Side length must be even, got {N}")
-
-    subkey1, subkey2, subkey3 = random.split(key, num=3)
-    indices, positions = get_indices((N,) * D)
-
-    # Sample uniformly the cells: (spatial,D)
-    choices = random.choice(subkey1, N**D, shape=(n_bodies, 1), replace=False, axis=0)
-    indices = jnp.take_along_axis(indices.reshape(-1, D), choices, axis=0)
-    positions = jnp.take_along_axis(positions.reshape(-1, D), choices, axis=0)
-
-    total_mass = 10
-    if initial_mass == "identical":
-        masses = jnp.ones(n_bodies)
-    elif initial_mass == "linspace":
-        masses = jnp.flip(jnp.linspace(0.5, 1, n_bodies))
-    elif initial_mass == "uniform":
-        masses = jnp.sort(random.uniform(subkey2, shape=(n_bodies,), minval=0.5), descending=True)
-    else:
-        raise ValueError(f"get_initial_bodies_cloud: invalid initial_mass={initial_mass}")
-
-    masses = total_mass * (masses / jnp.sum(masses))
-
-    if initial_velocity == "zero":
-        velocities = jnp.zeros((n_bodies, D))
-    elif initial_velocity == "normal":
-        velocities = random.normal(subkey3, shape=(n_bodies, D))
-        velocities -= jnp.mean(masses[:, None] * velocities, 0) / jnp.mean(masses)
-    else:
-        raise ValueError(f"get_initial_bodies_cloud: invalid initial_velocity={initial_velocity}")
-
-    return indices, positions, masses, velocities
-
-
-def get_input_image(
-    N: int, indices: Int[Array, "n_bodies D"], masses: Float[Array, " n_bodies"]
-) -> Float[Array, "1 spatial"]:
-    """
-    Place each body's mass at its pixel on an (N,)*D image, for any dimension D. Bodies are sampled
-    without replacement, so no two share a pixel.
-    """
-    D = indices.shape[1]
-    point_mass = jnp.zeros((N,) * D).at[tuple(indices.T)].set(masses)
-    return point_mass[None]
-
-
-def compute_gravity_force(
-    bodies_pos: Float[Array, "n_bodies D"],
-    bodies_mass: Float[Array, " n_bodies"],
-    softening: float,
-) -> Float[Array, "n_bodies D"]:
-    """
-    Softening is an idea from https://github.com/pmocz/nbody-python/blob/master/nbody.py
-    """
-    n_bodies = len(bodies_pos)
-
-    # along the diagonal of the first 2 elements will be the dist to itself, which should be 0
-    r_vecs = bodies_pos[None] - bodies_pos[:, None]  # (n_bodies,n_bodies,D) antisymmetric
-    r_cubed = jnp.sum(r_vecs**2, axis=-1, keepdims=True) + (softening**2)  # (n_bodies,n_bodies,1)
-    r_cubed = r_cubed ** (1.5)  # square root to get the norm, then cube
-
-    # (n_bodies,n_bodies,D)
-    gravity_force = (G * bodies_mass[None, :, None] * r_vecs) / r_cubed
-    diags = jnp.full(gravity_force.shape, jnp.eye(n_bodies)[..., None] != 0)
-    gravity_force = jnp.where(diags, 0, gravity_force)  # set the diag vectors to 0
-    return jnp.sum(gravity_force, axis=1)  # (n_bodies,D)
-
-
-def integrate_over_time(
-    positions: Float[Array, "n_bodies D"],
-    masses: Float[Array, " n_bodies"],
-    velocities: Float[Array, "n_bodies D"],
-    dt: float,
-    T: float,
-) -> tuple[
-    Float[Array, "timestep n_bodies D"],
-    Float[Array, "timestep n_bodies D"],
-    Float[Array, "timestep n_bodies D"],
-    Float[Array, " timestep"],
-]:
-    """
-    Given starting positions and masses, run the n-body simulation for a total of T time, in dt increments.
-    There is probably very accurate code out there to do this I imagine?
-    """
-
-    gravity_acc = compute_gravity_force(positions, masses, 0.1)
-    pos_history = [positions]
-    vel_history = [velocities]
-    gravity_history = [gravity_acc]
-    for _ in range(round(T / dt)):
-        # kick-drift-kick from https://github.com/pmocz/nbody-python/blob/master/nbody.py
-        # (1/2) kick
-        velocities += gravity_acc * dt / 2.0
-
-        # drift
-        positions += velocities * dt
-
-        # update accelerations
-        gravity_acc = compute_gravity_force(positions, masses, 0.1)
-
-        # (1/2) kick
-        velocities += gravity_acc * dt / 2.0
-
-        pos_history.append(positions)
-        vel_history.append(velocities)
-        gravity_history.append(gravity_acc)
-
-    ts = jnp.arange(len(pos_history)) * dt
-
-    return (
-        jnp.stack(pos_history),
-        jnp.stack(vel_history),
-        jnp.stack(gravity_history),
-        ts,
-    )
+from latent_point_cloud.data_gen import n_body
 
 
 class NBodyDataset(Dataset):
@@ -301,57 +42,26 @@ class NBodyDataset(Dataset):
         key: PRNGKeyArray,
         image_dir: pathlib.Path | None = None,
     ) -> None:
-        data_name = f"{D}D_L{n_samples}_N{N}_nbodies{n_bodies}_{initial_mass}-mass_{initial_velocity}-velocity_dt{dt}_T{T}"
-        file_path = root / data_type / f"{data_name}.npy"
-        (root / data_type).mkdir(exist_ok=True)  # construct train/val/test dir if its missing
-
-        if file_path.is_file():
-            data_dict = jnp.load(file_path, allow_pickle=True).item()
-            masses = data_dict["masses"]
-            indices = data_dict["indices"]  # (n_samples, n_bodies, D)
-            positions = data_dict["positions"]  # (n_samples, timesteps, n_bodies, tensor)
-            velocities = data_dict["velocities"]
-            gravity_accs = data_dict["gravity_accs"]
-            ts = data_dict["ts"]
-        else:
-            indices, initial_positions, masses, initial_velocities = eqx.filter_vmap(
-                get_initial_bodies_cloud
-            )(N, D, n_bodies, random.split(key, num=n_samples), initial_mass, initial_velocity)
-
-            # (n_samples, timesteps, n_bodies, tensor)
-            positions, velocities, gravity_accs, ts = eqx.filter_vmap(integrate_over_time)(
-                initial_positions, masses, initial_velocities, dt, T
-            )
-
-            # save positions, velocities, masses, and output positions, construct images at runtime
-            jnp.save(
-                file_path,
-                {
-                    "indices": indices,
-                    "positions": positions,
-                    "masses": masses,
-                    "velocities": velocities,
-                    "gravity_accs": gravity_accs,
-                    "ts": ts,
-                },
-                allow_pickle=True,
-            )
+        indices, masses, positions, velocities, _, _ = n_body.get_data(
+            root,
+            data_type,
+            D,
+            N,
+            n_samples,
+            n_bodies,
+            2.0,  # total_mass
+            initial_mass,
+            initial_velocity,
+            dt,
+            T,
+            key,
+            image_dir,
+        )
 
         self.masses = masses
-        self.input_images = eqx.filter_vmap(get_input_image)(N, indices, self.masses)
+        self.input_images = eqx.filter_vmap(n_body.get_input_image)(N, indices, self.masses)
         self.last_positions = positions[:, -1, :, None]
         self.last_velocities = velocities[:, -1, :, None]
-
-        if image_dir is not None:
-            plot_pos(
-                image_dir,
-                data_name,
-                positions[0],
-                velocities[0],
-                gravity_accs[0],
-                ts[0],
-                masses[0],
-            )
 
     def __len__(self: Self) -> int:
         return len(self.input_images)
@@ -366,7 +76,7 @@ class NBodyDataset(Dataset):
         # )
 
 
-def get_data(
+def get_dataloaders(
     data_dir: pathlib.Path,
     D: int,
     N: int,
@@ -426,78 +136,7 @@ class MSE(training.Loss):
         return jnp.mean(jnp.sum((x - y) ** 2, axis=tuple(range(1, x.ndim))))
 
 
-class MSEPermPointLoss(training.Loss):
-    """
-    The MSE loss between points, taking the minimum over permutations of the points. This should be
-    used as a metric at the end, not as a training loss.
-    """
-
-    def __call__(
-        self: Self,
-        x: Float[Array, "batch n_particles channels D"],
-        y: Float[Array, "batch n_particles channels D"],
-    ) -> Float[Array, ""]:
-        losses = []
-        for x_, y_ in zip(x, y):  # loop over batches
-            losses_ = []
-            for perm in it.permutations(range(len(x_))):
-                x_perm = x_[jnp.array(perm)]
-                losses_.append(jnp.sum((x_perm - y_) ** 2))
-
-            losses.append(jnp.min(jnp.stack(losses_)))  # min over permutations of points
-
-        return jnp.mean(jnp.stack(losses))  # mean over batch
-
-
-class AggregateMapper(training.Mapper):
-    """
-    A mapper that expects the models to output the point positions, then computes the average
-    pairwise distance between points, which is naturally a permutation invariant quantity.
-    """
-
-    def sum_inner(
-        self: Self, positions: Float[Array, "batch n_particles 1 D"]
-    ) -> Float[Array, " batch"]:
-        positions = positions[:, :, 0]  # (batch, n_particles, D)
-        # take the inner product for all pairs of positions, then sum over them
-        return jnp.einsum("bnD,bmD->b", positions, positions)
-
-    @eqx.filter_jit
-    def __call__(
-        self: Self,
-        model: eqx.Module,
-        x: Float[Array, "batch channels spatial"],
-        y: Float[Array, "batch n_particles out_c D"],
-    ) -> Float[Array, ""]:
-        """
-        Equivalent of the map_and_loss function.
-        """
-        pred_y = self.map(model, x)
-
-        # take the inner product for all pairs of positions, then sum over them
-        sum_inner_y = self.sum_inner(y)
-        sum_inner_pred_y = self.sum_inner(pred_y)
-
-        loss_outputs = [loss_f(sum_inner_pred_y, sum_inner_y) for loss_f in self.losses]
-
-        # if we aren't reducing the batch dimension, we don't want to squeeze it out
-        loss_outputs = jnp.stack(loss_outputs, axis=-1)
-        if len(self.losses) == 1:
-            squeeze_outputs = jnp.squeeze(loss_outputs, axis=0)
-        else:
-            squeeze_outputs = loss_outputs
-
-        return squeeze_outputs
-
-
 # Models
-
-
-def count_params(model: eqx.Module) -> int:
-    get_array_sizes = lambda m: [
-        x.size for x in jax.tree_util.tree_leaves(m, is_leaf=eqx.is_array) if eqx.is_array(x)
-    ]
-    return sum(get_array_sizes(model))
 
 
 class MLPOnly(eqx.Module):
@@ -815,7 +454,7 @@ class LowRankSpatialAttention(eqx.Module):
         self: Self, x: Float[Array, "in_c spatial"]
     ) -> Float[Array, "n_particles out_c D"]:
         spatial_dims = x.shape[1:]
-        _, grid_positions = get_indices(spatial_dims)  # (spatial,D)
+        _, grid_positions = n_body.get_indices(spatial_dims)  # (spatial,D)
         grid_positions = grid_positions.reshape(-1, self.D)  # (n_points,D)
 
         # Fourier features of the positions, (n_points, D * (1 + 2 * n_freqs))
@@ -968,7 +607,7 @@ class FullAttention(eqx.Module):
         self: Self, x: Float[Array, "in_c spatial"]
     ) -> Float[Array, "n_particles out_c D"]:
         spatial_dims = x.shape[1:]
-        _, grid_positions = get_indices(spatial_dims)  # (spatial,D)
+        _, grid_positions = n_body.get_indices(spatial_dims)  # (spatial,D)
         grid_positions = grid_positions.reshape(-1, self.D)  # (spatial_flat,D)
 
         # offsets between every query pixel i and key pixel j, (spatial_flat,spatial_flat,D)
@@ -1198,7 +837,7 @@ class Transolver(eqx.Module):
         self: Self, x: Float[Array, "in_c spatial"]
     ) -> Float[Array, "n_particles out_c D"]:
         spatial_dims = x.shape[1:]
-        _, grid_positions = get_indices(spatial_dims)  # (spatial,D)
+        _, grid_positions = n_body.get_indices(spatial_dims)  # (spatial,D)
         grid_positions = grid_positions.reshape(-1, self.D)  # (n_points,D)
 
         points = x.reshape(x.shape[0], -1).T  # (n_points,in_c), same ordering as grid_positions
@@ -1274,7 +913,7 @@ class CNNDensity(eqx.Module):
 
         # normalize it to a density, it adds to 1
         density = jax.nn.softmax(x, axis=1)  # (n_particles,spatial_flat)
-        positions = get_indices(spatial_dims)[1].reshape(-1, self.D)  # (spatial_flat,D)
+        positions = n_body.get_indices(spatial_dims)[1].reshape(-1, self.D)  # (spatial_flat,D)
         particles = density @ positions  # (n_particles,D)
 
         return particles[:, None]
@@ -1360,7 +999,7 @@ class EquivCNNDensity(eqx.Module):
 
         # normalize it to a density, it adds to 1
         density = jax.nn.softmax(x, axis=1)  # (n_particles,spatial_flat)
-        positions = get_indices(spatial_dims)[1].reshape(-1, self.D)  # (spatial_flat,D)
+        positions = n_body.get_indices(spatial_dims)[1].reshape(-1, self.D)  # (spatial_flat,D)
         particles = density @ positions  # (n_particles,D)
 
         return particles[:, None]
@@ -1389,6 +1028,8 @@ def train_and_eval(
     is_wandb: bool = False,
     wandb_project: str = "",
     args: argparse.Namespace | None = None,
+    *,
+    key: PRNGKeyArray,
 ) -> tuple[Float[Array, ""], ...]:
     if is_wandb:
         assert wandb_project != "", "wandb_project must be provided when is_wandb=True"
@@ -1397,10 +1038,12 @@ def train_and_eval(
     assert isinstance(train_dl.dataset, NBodyDataset)
 
     mapper = training.Mapper(MSE())
-    # mapper = AggregateMapper(MSE())
 
     model_name_extended = f"{model_name}_L{len(train_dl.dataset)}_e{epochs}"
-    print(f"{model_name_extended} (lr:{lr:.0e}) params: {count_params(model):,}")
+
+    key, subkey = random.split(key)
+    n_params = training.count_params(model, train_dl.dataset[0][0], subkey)
+    print(f"{model_name_extended} (lr:{lr:.0e}) params: {n_params:,}")
 
     model_path = model_dir / f"{model_name_extended}.eqx" if model_dir else None
     if model_path and model_path.is_file() and not overwrite_save_model:
@@ -1454,25 +1097,25 @@ def train_and_eval(
         _, axs = plt.subplots(
             nrows, ncols, figsize=(5 * ncols, 5 * nrows), subplot_kw={"box_aspect": 1}
         )
-        plot_image(axs[0], test_x[0, 0], "input image")
-        plot_bodies(
+        n_body.plot_image(axs[0], test_x[0, 0], "input image")
+        n_body.plot_bodies(
             axs[1],
             D,
             0,
+            jnp.ones(n_points),
             test_y[None, 0, :, 0],
             None,
             None,
-            jnp.ones(n_points),
             f"truth (mean dist {avg_dist_y:.3f})",
         )
-        plot_bodies(
+        n_body.plot_bodies(
             axs[2],
             D,
             0,
+            jnp.ones(n_points),
             pred_y[None, :, 0],
             None,
             None,
-            jnp.ones(n_points),
             f"{model_name} prediction (mean dist {avg_dist_pred_y:.3f})",
         )
 
@@ -1537,6 +1180,9 @@ def handleArgs() -> argparse.Namespace:
 
 
 if __name__ == "__main__":
+    """
+    This script learns models that take an image and preduct the positions of the n bodies.
+    """
     args = handleArgs()
 
     if (args.lr_range is not None and len(args.lr_range) > 1) and args.model_dir is not None:
@@ -1551,7 +1197,7 @@ if __name__ == "__main__":
     model_dir = None if args.model_dir is None else pathlib.Path(args.model_dir)
 
     key, subkey = random.split(key)
-    data = get_data(
+    data = get_dataloaders(
         data_dir,
         args.D,
         args.side_length,
@@ -1649,4 +1295,5 @@ if __name__ == "__main__":
         model_list = model_list_
 
     for model_kwargs in model_list:
-        train_and_eval(data, **model_kwargs)
+        key, subkey = random.split(key)
+        train_and_eval(data, **model_kwargs, key=subkey)
