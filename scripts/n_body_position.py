@@ -43,10 +43,9 @@ class NBodyDataset(Dataset):
         image_dir: pathlib.Path | None = None,
     ) -> None:
         indices, masses, positions, velocities, _, _ = n_body.get_data(
-            root,
-            data_type,
+            root / data_type,
             D,
-            N,
+            ("uniform-grid", N),
             n_samples,
             n_bodies,
             2.0,  # total_mass
@@ -57,6 +56,7 @@ class NBodyDataset(Dataset):
             key,
             image_dir,
         )
+        assert indices is not None
 
         self.masses = masses
         self.input_images = eqx.filter_vmap(n_body.get_input_image)(N, indices, self.masses)
