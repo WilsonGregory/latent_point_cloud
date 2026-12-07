@@ -1,4 +1,3 @@
-import os
 import pathlib
 from typing import Literal
 
@@ -8,9 +7,12 @@ import jax
 import jax.numpy as jnp
 import matplotlib.axes
 import matplotlib.pyplot as plt
+import numpy as np
 from jax import random
 from jaxtyping import Array, Float, Int, PRNGKeyArray
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.collections import LineCollection
+from matplotlib.figure import Figure
 from PIL import Image
 
 G = 1  # the gravitational constant. These are not in actual units yet, so we can use 1.
@@ -23,8 +25,9 @@ def plot_image(
     ax: matplotlib.axes.Axes | None,
     img_data: Float[Array, " spatial"],
     title: str,
+    **kwargs,
 ) -> None:
-    geom.GeometricImage(img_data, 0, img_data.ndim).plot(ax, title, colorbar=True)
+    geom.GeometricImage(img_data, 0, img_data.ndim).plot(ax, title, colorbar=True, **kwargs)
 
 
 def plot_bodies(
@@ -36,6 +39,7 @@ def plot_bodies(
     velocities: Float[Array, "timesteps n_points D"] | None,
     accs: Float[Array, "timesteps n_points D"] | None,
     title: str,
+    extent: float = 1.0,
 ) -> None:
     if ax is None:
         ax = plt.subplot(1, 1, 1)
@@ -60,9 +64,42 @@ def plot_bodies(
         ax.add_collection(lc)
 
     ax.set_title(title)
-    extent = float(jnp.max(jnp.abs(positions))) * 1.1  # 10% increase on the extent bounds
     ax.set_xlim(-extent, extent)
     ax.set_ylim(-extent, extent)
+
+
+def render_bodies(
+    masses: Float[Array, " n_points"],
+    positions: Float[Array, "n_points D"],
+    N: int = 256,
+    radius_px: float = 3.0,
+    extent: float = 1.0,
+) -> Float[Array, " spatial"]:
+    """
+    Render the bodies at a single timestep as an image of shape (N, N), without matplotlib. The
+    pixel centers are the grid from get_indices((N, N), extent), so the first and last pixel
+    centers sit exactly on -extent and extent and the spacing is 2 * extent / (N - 1). Only the
+    first two coordinates of each position are used. Each body is a disk of radius `radius_px` pixels whose value is the body's
+    mass everywhere inside it. The edge is antialiased over one pixel: a pixel's value ramps
+    linearly from the full mass to 0 as its center goes from half a pixel inside the circle to half
+    a pixel outside. Overlapping bodies add linearly, so where disks overlap the value is the sum of
+    their masses. The axes follow the ginjax / get_indices "ij" convention: axis 0 is x and axis 1
+    is y, both increasing with the index, so img[i, j] is the pixel at (x_i, y_j). This is not the
+    (row, column) convention of imshow; plot with plot_image (GeometricImage.plot), which handles
+    the ordering. Pure JAX, so it can be jitted, vmapped, and differentiated with respect to masses
+    and positions. The gradient with respect to positions comes only from the antialiased edge
+    pixels.
+    """
+    _, grid = get_indices((N, N), extent)  # (N, N, 2), grid[i, j] = (x_i, y_j)
+    pixel_size = 2 * extent / (N - 1)  # spacing of the linspace grid in coordinates
+
+    # offsets from each body to each pixel center, in pixel units, (n_points, N, N, 2)
+    offsets = (grid[None] - positions[:, None, None, :2]) / pixel_size
+    # clamp before the sqrt so its gradient stays finite when a body sits exactly on a pixel center
+    dist = jnp.sqrt(jnp.maximum(jnp.sum(offsets**2, axis=-1), 1e-12))  # (n_points, N, N)
+    # 1 inside the disk, 0 outside, with a linear ramp one pixel wide across the edge
+    disks = jnp.clip(radius_px - dist + 0.5, 0.0, 1.0)
+    return jnp.einsum("n,nxy->xy", masses, disks)
 
 
 def plot_pos(
@@ -76,21 +113,21 @@ def plot_pos(
 ) -> None:
     D = positions.shape[-1]
 
-    for step in range(len(positions)):
-        plot_bodies(None, D, step, masses, positions, velocities, gravity_accs, f"t={ts[step]:.3f}")
-        plt.savefig(image_dir / f"gravity_step{step}.png")
-        plt.close()
+    # One in-memory figure reused for every frame. It is not registered with pyplot, so there is
+    # nothing to close and no global figure state is touched.
+    fig = Figure()  # default figsize/dpi, same as the plt.subplot figure used before
+    canvas = FigureCanvasAgg(fig)
+    ax = fig.add_subplot(1, 1, 1)
 
     images = []
-    frame_images = [x for x in os.listdir(image_dir) if "gravity_step" in x]
-    for file_name in sorted(
-        frame_images,
-        key=lambda x: int(x[x.rfind("gravity_step") + len("gravity_step") : x.rfind(".png")]),
-    ):
-        images.append(Image.open(image_dir / file_name))
-        os.remove(image_dir / file_name)
+    for step in range(len(positions)):
+        ax.clear()  # plot_bodies sets the title and limits again on each call
+        plot_bodies(ax, D, step, masses, positions, velocities, gravity_accs, f"t={ts[step]:.3f}")
+        canvas.draw()
+        # copy the RGBA buffer, because the canvas reuses it on the next draw
+        images.append(Image.fromarray(np.asarray(canvas.buffer_rgba())).convert("RGB"))
 
-    # 2. Save as an animated GIF
+    # Save as an animated GIF
     images[0].save(
         image_dir / f"{data_name}_animation.gif",
         save_all=True,  # Ensures all frames are included, not just the first one
@@ -105,7 +142,7 @@ def plot_pos(
 
 
 def get_indices(
-    spatial_dims: tuple[int, ...],
+    spatial_dims: tuple[int, ...], extent: float = 1.0
 ) -> tuple[Int[Array, "spatial D"], Float[Array, "spatial D"]]:
     D = len(spatial_dims)
     if spatial_dims != (spatial_dims[0],) * D:
@@ -114,7 +151,7 @@ def get_indices(
     spatial_range = [jnp.arange(N) for N in spatial_dims]
     indices = jnp.stack(jnp.meshgrid(*spatial_range, indexing="ij"), axis=-1)
 
-    spatial_linspace = [jnp.linspace(-1, 1, num=N) for N in spatial_dims]
+    spatial_linspace = [jnp.linspace(-extent, extent, num=N) for N in spatial_dims]
     positions = jnp.stack(jnp.meshgrid(*spatial_linspace, indexing="ij"), axis=-1)
     # indices and positions need to use the same indexing so that rotations work properly.
     # But then when they are plotted (especially if using imshow), you need to make sure to swap
@@ -122,8 +159,63 @@ def get_indices(
     return indices, positions
 
 
-def get_initial_bodies_cloud(
-    N: int,
+def gen_masses(
+    n_bodies: int,
+    total_mass: float | None,
+    initial_mass: Literal["identical", "linspace", "uniform"],
+    key: PRNGKeyArray,
+) -> Float[Array, " n_bodies"]:
+    """
+    Generate the masses of each body. If total mass is provided, they are normalized to the total
+    mass. The masses are then sorted in descending order.
+
+    args:
+        n_bodies: the number of bodies in the simulation
+        total_mass: the total mass of the bodies
+        initial_mass: How to generate the masses. If 'identical', all the masses are the same. If
+            'linspace', they are generated by linspace(0.5,1,n_bodies). If 'uniform', they are
+            sampled form a uniform distribution [0.5,1].
+
+    returns: A jax array of the masses.
+    """
+    if initial_mass == "identical":
+        masses = jnp.ones(n_bodies)
+    elif initial_mass == "linspace":
+        masses = jnp.flip(jnp.linspace(0.5, 1, n_bodies))
+    elif initial_mass == "uniform":
+        masses = jnp.sort(random.uniform(key, shape=(n_bodies,), minval=0.5), descending=True)
+    else:
+        raise ValueError(f"gen_masses: invalid initial_mass={initial_mass}")
+
+    if total_mass is not None:
+        masses = total_mass * (masses / jnp.sum(masses))
+
+    return masses
+
+
+def gen_velocities(
+    D: int,
+    n_bodies: int,
+    initial_velocity: Literal["zero", "normal"],
+    masses: Float[Array, " n_bodies"],
+    key: PRNGKeyArray,
+) -> Float[Array, "n_bodies D"]:
+    """
+    Generate the initial velocities of each body.
+    """
+    if initial_velocity == "zero":
+        velocities = jnp.zeros((n_bodies, D))
+    elif initial_velocity == "normal":
+        velocities = random.normal(key, shape=(n_bodies, D))
+        velocities -= jnp.mean(masses[:, None] * velocities, 0) / jnp.mean(masses)
+    else:
+        raise ValueError(f"gen_velocities: invalid initial_velocity={initial_velocity}")
+
+    return velocities
+
+
+def gen_initial_bodies(
+    initial_position: tuple[Literal["uniform-grid"], int] | tuple[Literal["uniform-cloud"], float],
     D: int,
     n_bodies: int,
     key: PRNGKeyArray,
@@ -131,57 +223,62 @@ def get_initial_bodies_cloud(
     initial_mass: Literal["identical", "linspace", "uniform"],
     initial_velocity: Literal["zero", "normal"],
 ) -> tuple[
-    Int[Array, "n_bodies D"],
-    Float[Array, "n_bodies D"],
+    Int[Array, "n_bodies D"] | None,
     Float[Array, " n_bodies"],
+    Float[Array, "n_bodies D"],
     Float[Array, "n_bodies D"],
 ]:
     """
-    Generate the masses, positions, and initial velocities for n_bodies. If uniform_mass is false,
-    the masses are sorted from highest mass to lowest mass.
+    Generate the masses, positions, and initial velocities for n_bodies. The masses are sorted from
+    highest mass to lowest mass.
 
     args:
-        N: the size of the image to place them in.
+        initial_position: how to choose the initial positions, a tuple consisting of the key and any
+            parameters. For uniform-grid, the indices are sampled uniformly without replacement from
+            a grid with sidelength N. For uniform-cloud, the positions are sampled uniformly from a
+            square box given by the extent value.
         D: the dimension of the space
         n_bodies: the number of bodies in the simulation
-        key: key for randomness
-        initial_mass: if true, all bodies have the same mass, otherwise they are uniform [0.5,1]
+        key: key for randomnesss
+        total_mass: the total mass of the bodies
+        initial_mass: How to generate the masses. If 'identical', all the masses are the same. If
+            'linspace', they are generated by linspace(0.5,1,n_bodies). If 'uniform', they are
+            sampled form a uniform distribution [0.5,1].
         initial_velocity: zero initial velocity, or normal to sample from a normal distribution
 
     returns:
-        the positions in D dimensions, masses, and velocities in D dimensions
+        An array of the indices if uniform-grid, or None if uniform-cloud, the masses, positions and
+        velocities of the n_bodies.
     """
-    if (N % 2) != 0:
-        raise ValueError(f"Side length must be even, got {N}")
-
     subkey1, subkey2, subkey3 = random.split(key, num=3)
-    indices, positions = get_indices((N,) * D)
+    if initial_position[0] == "uniform-grid":
+        N = initial_position[1]
+        if (N % 2) != 0:
+            raise ValueError(f"gen_initial_bodies: Side length must be even, got {N}")
 
-    # Sample uniformly the cells: (spatial,D)
-    choices = random.choice(subkey1, N**D, shape=(n_bodies, 1), replace=False, axis=0)
-    indices = jnp.take_along_axis(indices.reshape(-1, D), choices, axis=0)
-    positions = jnp.take_along_axis(positions.reshape(-1, D), choices, axis=0)
+        indices, positions = get_indices((N,) * D)
 
-    if initial_mass == "identical":
-        masses = jnp.ones(n_bodies)
-    elif initial_mass == "linspace":
-        masses = jnp.flip(jnp.linspace(0.5, 1, n_bodies))
-    elif initial_mass == "uniform":
-        masses = jnp.sort(random.uniform(subkey2, shape=(n_bodies,), minval=0.5), descending=True)
+        # Sample uniformly the cells: (spatial,D)
+        choices = random.choice(subkey1, N**D, shape=(n_bodies, 1), replace=False, axis=0)
+        indices = jnp.take_along_axis(indices.reshape(-1, D), choices, axis=0)
+        positions = jnp.take_along_axis(positions.reshape(-1, D), choices, axis=0)
+
+    elif initial_position[0] == "uniform-cloud":
+        extent = initial_position[1]
+        if extent > 1.0:
+            raise ValueError(f"gen_initial_bodies: Extent must be at most 1.0, got {extent}.")
+
+        indices = None
+        positions = random.uniform(subkey1, shape=(n_bodies, D), minval=-extent, maxval=extent)
     else:
-        raise ValueError(f"get_initial_bodies_cloud: invalid initial_mass={initial_mass}")
+        raise ValueError(
+            "gen_initial_bodies: Initial position must be uniform-grid or uniform-cloud."
+        )
 
-    masses = total_mass * (masses / jnp.sum(masses))
+    masses = gen_masses(n_bodies, total_mass, initial_mass, subkey2)
+    velocities = gen_velocities(D, n_bodies, initial_velocity, masses, subkey3)
 
-    if initial_velocity == "zero":
-        velocities = jnp.zeros((n_bodies, D))
-    elif initial_velocity == "normal":
-        velocities = random.normal(subkey3, shape=(n_bodies, D))
-        velocities -= jnp.mean(masses[:, None] * velocities, 0) / jnp.mean(masses)
-    else:
-        raise ValueError(f"get_initial_bodies_cloud: invalid initial_velocity={initial_velocity}")
-
-    return indices, positions, masses, velocities
+    return indices, masses, positions, velocities
 
 
 def get_input_image(
@@ -277,9 +374,8 @@ def integrate_over_time(
 
 def get_data(
     root: pathlib.Path,
-    data_type: Literal["train", "val", "test"],
     D: int,
-    N: int,
+    initial_position: tuple[Literal["uniform-grid"], int] | tuple[Literal["uniform-cloud"], float],
     n_samples: int,
     n_bodies: int,
     total_mass: float,
@@ -290,30 +386,60 @@ def get_data(
     key: PRNGKeyArray,
     image_dir: pathlib.Path | None = None,
 ) -> tuple[
-    Float[Array, "n_samples n_bodies D"],
+    Float[Array, "n_samples n_bodies D"] | None,
     Float[Array, "n_samples n_bodies"],
     Float[Array, "n_samples timesteps n_bodies D"],
     Float[Array, "n_samples timesteps n_bodies D"],
     Float[Array, "n_samples timesteps n_bodies D"],
     Float[Array, "n_samples timesteps"],
 ]:
-    data_name = f"{D}D_L{n_samples}_N{N}_nbodies{n_bodies}_{initial_mass}-mass_{initial_velocity}-velocity_dt{dt}_T{T_max}"
-    file_path = root / data_type / f"{data_name}.npy"
-    (root / data_type).mkdir(exist_ok=True)  # construct train/val/test dir if its missing
+    """
+    Generate the masses, positions, and initial velocities for n_bodies. The masses are sorted from
+    highest mass to lowest mass.
+
+    args:
+        root: directory to save the data, it will be created if it doesn't exist
+        initial_position: how to choose the initial positions, a tuple consisting of the key and any
+            parameters. For uniform-grid, the indices are sampled uniformly without replacement from
+            a grid with sidelength N. For uniform-cloud, the positions are sampled uniformly from a
+            square box given by the extent value.
+        D: the dimension of the space
+        n_bodies: the number of bodies in the simulation
+        total_mass: the total mass of the n_bodies
+        total_mass: the total mass of the bodies
+        initial_mass: How to generate the masses. If 'identical', all the masses are the same. If
+            'linspace', they are generated by linspace(0.5,1,n_bodies). If 'uniform', they are
+            sampled form a uniform distribution [0.5,1].
+        initial_velocity: zero initial velocity, or normal to sample from a normal distribution
+        dt: Time increment for the numerical integrator
+        T_max: total time of the simulation
+        key: key for randomnesss
+        image_dir: directory to save a gif of the first sample.
+
+    returns:
+        An array of the indices if uniform-grid, or None if uniform-cloud, the masses, positions,
+        velocities, accelerations, and timesteps of the n_bodies.
+    """
+    data_name = (
+        f"{D}D_L{n_samples}_{'-'.join(map(str, initial_position))}_nbodies{n_bodies}_"
+        f"{initial_mass}-mass_{initial_velocity}-velocity_dt{dt}_T{T_max}"
+    )
+    file_path = root / f"{data_name}.npy"
+    root.mkdir(exist_ok=True)  # construct train/val/test dir if its missing
 
     if file_path.is_file():
         data_dict = jnp.load(file_path, allow_pickle=True).item()
         masses = data_dict["masses"]
-        indices = data_dict["indices"]  # (n_samples, n_bodies, D)
+        indices = data_dict["indices"]  # (n_samples, n_bodies, D) or none
         positions = data_dict["positions"]  # (n_samples, timesteps, n_bodies, tensor)
         velocities = data_dict["velocities"]
         gravity_accs = data_dict["gravity_accs"]
         ts = data_dict["ts"]
     else:
-        indices, initial_positions, masses, initial_velocities = eqx.filter_vmap(
-            get_initial_bodies_cloud
+        indices, masses, initial_positions, initial_velocities = eqx.filter_vmap(
+            gen_initial_bodies
         )(
-            N,
+            initial_position,
             D,
             n_bodies,
             random.split(key, num=n_samples),

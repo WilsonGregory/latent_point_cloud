@@ -2,7 +2,7 @@ import argparse
 import math
 import pathlib
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from typing import Literal, Self
 
 import equinox as eqx
@@ -46,10 +46,9 @@ class NBodyDataset(Dataset):
     ) -> None:
         subkey1, subkey2 = random.split(key)
         indices, masses, positions, velocities, _, ts = n_body.get_data(
-            root,
-            data_type,
+            root / data_type,
             D,
-            N,
+            ("uniform-grid", N),
             n_samples,
             n_bodies,
             total_mass,
@@ -60,6 +59,7 @@ class NBodyDataset(Dataset):
             subkey1,
             image_dir,
         )
+        assert indices is not None
 
         self.masses = masses
         self.input_images = eqx.filter_vmap(n_body.get_input_image)(N, indices, self.masses)
@@ -417,9 +417,9 @@ def train_and_eval(
 
 def handleArgs() -> argparse.Namespace:
     """
-    time uv run python3 scripts/n_body.py \
+    time uv run python3 scripts/n_body_dynamics.py \
     --data-dir data/n_body/ --n-train 128 --n-val 128 --n-test 128 -N 16 \
-    --T-max 1.5 \
+    --T-max 0.01 --n-bodies 3 --initial-mass uniform \
     --image-dir images/n_body/
     """
     parser = utils.get_common_parser()
