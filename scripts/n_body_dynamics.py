@@ -2,7 +2,7 @@ import argparse
 import math
 import pathlib
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Literal, Self
 
 import equinox as eqx
@@ -21,7 +21,56 @@ from latent_point_cloud import training, utils
 from latent_point_cloud.data_gen import n_body
 
 
+def plot_results(
+    results: dict[str, np.ndarray],
+    T_range: Sequence[float],
+    n_trials: int,
+    image_dir: pathlib.Path | None,
+) -> None:
+    _, ax = plt.subplots(figsize=(6, 4))
+    for label, model_results in results.items():
+        mean_results = model_results.mean(axis=1)
+        std_results = model_results.std(axis=1)
+
+        line = ax.plot(T_range, mean_results, marker="x", label=label)[0]
+        ax.fill_between(
+            T_range,
+            mean_results - std_results,
+            mean_results + std_results,
+            alpha=0.3,
+            color=line.get_color(),
+        )
+        ax.scatter(
+            np.repeat(T_range, n_trials),
+            model_results.reshape(-1),
+            s=12,
+            alpha=0.5,
+            color=line.get_color(),
+        )
+    ax.set_xscale("log")
+    ax.set_xlabel("T_max")
+    ax.set_ylabel("Test MSE")
+    ax.set_title(f"Test loss vs. T_max ({n_trials} trials, mean ± std)")
+    ax.legend()
+    plt.tight_layout()
+
+    if image_dir is not None:
+        plt.savefig(image_dir / f"test_loss_vs_T_max_{n_trials}trials.png")
+    else:
+        plt.show()
+    plt.close()
+
+
 class NBodyDataset(Dataset):
+    D: int
+    initial_position: tuple[Literal["uniform-grid"], int] | tuple[Literal["uniform-cloud"], float]
+    n_samples: int
+    n_bodies: int
+    initial_mass: Literal["identical", "linspace", "uniform"]
+    initial_velocity: Literal["zero", "normal"]
+    dt: float
+    T_max: float
+
     input_images: Float[Array, "n_samples channels spatial"]
     last_positions: Float[Array, "n_samples n_bodies D"]
     last_velocities: Float[Array, "n_samples n_bodies D"]
@@ -44,19 +93,27 @@ class NBodyDataset(Dataset):
         key: PRNGKeyArray,
         image_dir: pathlib.Path | None = None,
     ) -> None:
-        subkey1, subkey2 = random.split(key)
+        self.D = D
+        self.initial_position = ("uniform-grid", N)
+        self.n_samples = n_samples
+        self.n_bodies = n_bodies
+        self.initial_mass = initial_mass
+        self.initial_velocity = initial_velocity
+        self.dt = dt
+        self.T_max = T_max
+
         indices, masses, positions, velocities, _, ts = n_body.get_data(
             root / data_type,
-            D,
-            ("uniform-grid", N),
-            n_samples,
-            n_bodies,
+            self.D,
+            self.initial_position,
+            self.n_samples,
+            self.n_bodies,
             total_mass,
-            initial_mass,
-            initial_velocity,
-            dt,
-            T_max,
-            subkey1,
+            self.initial_mass,
+            self.initial_velocity,
+            self.dt,
+            self.T_max,
+            key,
             image_dir,
         )
         assert indices is not None
@@ -64,12 +121,9 @@ class NBodyDataset(Dataset):
         self.masses = masses
         self.input_images = eqx.filter_vmap(n_body.get_input_image)(N, indices, self.masses)
 
-        choices = random.choice(subkey2, ts.shape[1], shape=(n_samples,), replace=True)
-        select = jax.vmap(lambda arr, idx: arr[idx])  # feels like this jax function exists
-
-        self.last_positions = select(positions, choices)
-        self.last_velocities = select(velocities, choices)
-        self.last_times = select(ts, choices)
+        self.last_positions = positions[:, -1]
+        self.last_velocities = velocities[:, -1]
+        self.last_times = ts[:, -1]
 
     def __len__(self: Self) -> int:
         return len(self.input_images)
@@ -81,10 +135,17 @@ class NBodyDataset(Dataset):
             np.array(self.last_positions[idx]),
         )
 
-        # TODO: velocities are currently unused
-        # return np.asarray(self.input_images[idx]), np.asarray(
-        #     jnp.concat([self.last_positions[idx], self.last_velocities[idx]], axis=1)
-        # )
+    def __str__(self: Self) -> str:
+        return n_body.get_data_name(
+            self.D,
+            self.initial_position,
+            self.n_samples,
+            self.n_bodies,
+            self.initial_mass,
+            self.initial_velocity,
+            self.dt,
+            self.T_max,
+        )
 
 
 def get_dataloaders(
@@ -172,6 +233,20 @@ class MSE(training.Loss):
 
 
 # Models
+
+
+class ZeroBaseline(eqx.Module):
+    D: int
+    n_particles: int
+
+    def __init__(self: Self, D: int, n_particles: int) -> None:
+        self.D = D
+        self.n_particles = n_particles
+
+    def __call__(
+        self: Self, x: tuple[Float[Array, "in_c spatial"], Float[Array, ""]]
+    ) -> Float[Array, "n_particles D"]:
+        return jnp.zeros((self.n_particles, self.D))
 
 
 class EquivCNNDensity(eqx.Module):
@@ -378,6 +453,8 @@ def train_and_eval(
             jax.vmap(trained_model.predict_particles)
         )(test_x)
 
+        mse = MSE()(pred_positions[0, 0, -1], test_y[0, 0])
+
         nrows, ncols = 1, 3
         _, axs = plt.subplots(
             nrows, ncols, figsize=(5 * ncols, 5 * nrows), subplot_kw={"box_aspect": 1}
@@ -386,25 +463,24 @@ def train_and_eval(
         n_body.plot_bodies(
             axs[1], D, 0, jnp.ones(n_bodies), test_y[0, 0, None], None, None, "truth"
         )
-        step = round(test_x[1][0, 0] / trained_model.dt)
         n_body.plot_bodies(
             axs[2],
             D,
-            step,
-            pred_masses[0, 0],
-            pred_positions[0, 0],
-            pred_velocities[0, 0],
-            pred_accelerations[0, 0],
-            f"{model_name} prediction",
+            0,
+            pred_masses[0, 0],  # predicted masses are bad
+            pred_positions[0, 0, -1:],
+            None,
+            None,
+            f"{model_name} prediction (mse: {mse:.3e})",
         )
 
-        plt.savefig(image_dir / f"{model_name}_sample_out.png")
+        plt.savefig(image_dir / f"{model_name}_{test_dl.dataset}_sample_out.png")
         plt.close()
 
         if plot_gif:
             n_body.plot_pos(
                 image_dir,
-                model_name,
+                f"{model_name}_{test_dl.dataset}",
                 pred_masses[0, 0],
                 pred_positions[0, 0],
                 pred_velocities[0, 0],
@@ -420,7 +496,7 @@ def handleArgs() -> argparse.Namespace:
     time uv run python3 scripts/n_body_dynamics.py \
     --data-dir data/n_body/ --n-train 128 --n-val 128 --n-test 128 -N 16 \
     --T-max 0.01 --n-bodies 3 --initial-mass uniform \
-    --image-dir images/n_body/
+    --image-dir images/n_body/dynamics/
     """
     parser = utils.get_common_parser()
 
@@ -432,7 +508,10 @@ def handleArgs() -> argparse.Namespace:
     )
     parser.add_argument("--dt", help="time increment for the simulation", type=float, default=0.01)
     parser.add_argument(
-        "--T-max", help="total time for the simulation to run", type=float, default=10.0
+        "--T-max",
+        help="total time for the simulation to run. Can also be a range of values",
+        type=lambda s: tuple(float(x) for x in s.split(",")) if isinstance(s, str) else None,
+        default="10.0",
     )
     parser.add_argument("--total-mass", help="total mass of all bodies", type=float, default=2.0)
     parser.add_argument(
@@ -487,26 +566,6 @@ if __name__ == "__main__":
     image_dir = None if args.image_dir is None else pathlib.Path(args.image_dir)
     model_dir = None if args.model_dir is None else pathlib.Path(args.model_dir)
 
-    key, subkey = random.split(key)
-    data = get_dataloaders(
-        data_dir,
-        args.D,
-        args.side_length,
-        args.n_bodies,
-        args.dt,
-        args.T_max,
-        args.total_mass,
-        args.n_train,
-        args.n_val,
-        args.n_test,
-        args.initial_mass,
-        args.initial_velocity,
-        subkey,
-        args.batch_size,
-        image_dir,
-        args.plot_gif,
-    )
-
     kwargs = {
         "batch_size": args.batch_size,
         "epochs": args.epochs,
@@ -525,35 +584,77 @@ if __name__ == "__main__":
         [1], [0], [0], args.D, operators, scale=geom.FilterScaling.ONE
     )
 
-    key, *subkeys = random.split(key, num=10)
-    model_list = [
-        {
-            **kwargs,
-            "model_name": "EquivCNNDensity",
-            "model": EquivCNNDensity(
-                args.D,
-                1,
-                args.n_bodies,
-                args.dt,
-                args.T_max,
-                args.total_mass,
-                64,
-                1,
-                conv_filters,
-                key=subkeys[2],
-            ),
-            "lr": 1e-2,
-        },
-    ]
+    T_range = args.T_max
 
-    if args.lr_range is not None:
-        # set the learning rates to each one in the lr_range
-        model_list_ = []
-        for lr in args.lr_range:
-            model_list_ += [{**model_kwargs, "lr": lr} for model_kwargs in model_list]
-
-        model_list = model_list_
-
-    for model_kwargs in model_list:
+    # model label -> (len(T_range), n_trials) array of test losses
+    results: dict[str, np.ndarray] = {}
+    for i, T_max in enumerate(T_range):
         key, subkey = random.split(key)
-        train_and_eval(data, **model_kwargs, key=subkey)
+        data = get_dataloaders(
+            data_dir,
+            args.D,
+            args.side_length,
+            args.n_bodies,
+            args.dt,
+            T_max,
+            args.total_mass,
+            args.n_train,
+            args.n_val,
+            args.n_test,
+            args.initial_mass,
+            args.initial_velocity,
+            subkey,
+            args.batch_size,
+            image_dir,
+            args.plot_gif,
+        )
+        for t in range(args.n_trials):  # num trials
+            print(f"T_max={T_max}, trial {t}")
+            key, *subkeys = random.split(key, num=10)
+            model_list = [
+                {
+                    **kwargs,
+                    "model_name": "EquivCNNDensity",
+                    "model": EquivCNNDensity(
+                        args.D,
+                        1,
+                        args.n_bodies,
+                        args.dt,
+                        T_max,
+                        args.total_mass,
+                        64,
+                        1,
+                        conv_filters,
+                        key=subkeys[2],
+                    ),
+                    "lr": 1e-2,
+                },
+                {
+                    **kwargs,
+                    "model_name": "ZeroBaseline",
+                    "model": ZeroBaseline(args.D, args.n_bodies),
+                    "lr": 1,
+                },
+            ]
+
+            if args.lr_range is not None:
+                # set the learning rates to each one in the lr_range
+                model_list_ = []
+                for lr in args.lr_range:
+                    model_list_ += [{**model_kwargs, "lr": lr} for model_kwargs in model_list]
+
+                model_list = model_list_
+
+            for model_kwargs in model_list:
+                key, subkey = random.split(key)
+                _, _, test_loss = train_and_eval(data, **model_kwargs, key=subkey)
+
+                label = model_kwargs["model_name"]
+                if args.lr_range is not None:
+                    label = f"{label} (lr={model_kwargs['lr']:.0e})"
+
+                if label not in results:
+                    results[label] = np.full((len(T_range), args.n_trials), np.nan)
+                results[label][i, t] = test_loss
+
+    plot_results(results, T_range, args.n_trials, image_dir)
