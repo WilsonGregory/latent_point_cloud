@@ -22,6 +22,7 @@ from latent_point_cloud.data_gen import n_body
 
 
 class NBodyDataset(Dataset):
+    n_bodies: int
     input_images: Float[Array, "n_samples channels spatial"]
     last_positions: Float[Array, "n_samples n_bodies 1 D"]
     last_velocities: Float[Array, "n_samples n_bodies 1 D"]
@@ -42,6 +43,8 @@ class NBodyDataset(Dataset):
         key: PRNGKeyArray,
         image_dir: pathlib.Path | None = None,
     ) -> None:
+        self.n_bodies = n_bodies
+
         indices, masses, positions, velocities, _, _ = n_body.get_data(
             root / data_type,
             D,
@@ -185,9 +188,6 @@ class MLPOnly(eqx.Module):
 
         x = self.decoder(x.ravel())
         positions = x[: self.n_particles * self.D].reshape(self.n_particles, self.D)
-        velocities = x[self.n_particles * self.D : 2 * self.n_particles * self.D].reshape(
-            self.n_particles, self.D
-        )
 
         return positions[:, None]
 
@@ -244,12 +244,8 @@ class SimpleConv(eqx.Module):
 
         x = self.decoder(x.ravel())
         positions = x[: self.n_particles * self.D].reshape(self.n_particles, self.D)
-        velocities = x[self.n_particles * self.D : 2 * self.n_particles * self.D].reshape(
-            self.n_particles, self.D
-        )
 
         return positions[:, None]
-        # return jnp.stack([positions, velocities], axis=1)
 
 
 class LowRankSpatialAttention(eqx.Module):
@@ -976,6 +972,8 @@ class EquivCNNDensity(eqx.Module):
             self.layers.append(
                 ginjax.layers.VectorNeuronNonlinear(mid_keys, D, activation_f, key=subkey2)
             )
+
+            # if i == 0:  # only include the layernorm in the first one
             self.layers.append(self.TransformerLayerNorm(conv_width))
 
         key, subkey = random.split(key)
@@ -1003,15 +1001,6 @@ class EquivCNNDensity(eqx.Module):
         particles = density @ positions  # (n_particles,D)
 
         return particles[:, None]
-
-
-def avg_relative_dist(positions: Float[Array, "batch n_particles 1 D"]) -> Float[Array, " batch"]:
-    positions = positions[:, :, 0]
-    n_particles = positions.shape[1]
-    total_dist = jnp.sum(
-        jnp.linalg.norm(positions[:, :, None] - positions[:, None], axis=-1), axis=(1, 2)
-    )
-    return total_dist / (n_particles**2 - n_particles)
 
 
 def train_and_eval(
@@ -1090,8 +1079,7 @@ def train_and_eval(
         assert callable(trained_model)
         pred_y = trained_model(test_x[0])
 
-        avg_dist_pred_y = float(avg_relative_dist(mapper.map(trained_model, test_x))[0])
-        avg_dist_y = float(avg_relative_dist(test_y)[0])
+        mse = MSE()(pred_y, test_y[0])
 
         nrows, ncols = 1, 3
         _, axs = plt.subplots(
@@ -1099,14 +1087,7 @@ def train_and_eval(
         )
         n_body.plot_image(axs[0], test_x[0, 0], "input image")
         n_body.plot_bodies(
-            axs[1],
-            D,
-            0,
-            jnp.ones(n_points),
-            test_y[None, 0, :, 0],
-            None,
-            None,
-            f"truth (mean dist {avg_dist_y:.3f})",
+            axs[1], D, 0, jnp.ones(n_points), test_y[None, 0, :, 0], None, None, "truth"
         )
         n_body.plot_bodies(
             axs[2],
@@ -1116,10 +1097,11 @@ def train_and_eval(
             pred_y[None, :, 0],
             None,
             None,
-            f"{model_name} prediction (mean dist {avg_dist_pred_y:.3f})",
+            f"{model_name} prediction (mse: {mse:.3e})",
         )
 
-        plt.savefig(image_dir / f"{model_name}_sample_out.png")
+        assert isinstance(test_dl.dataset, NBodyDataset)
+        plt.savefig(image_dir / f"{model_name}_nbodies{test_dl.dataset.n_bodies}_sample_out.png")
         plt.close()
 
     return train_loss, val_loss, test_loss
@@ -1127,10 +1109,10 @@ def train_and_eval(
 
 def handleArgs() -> argparse.Namespace:
     """
-    time uv run python3 scripts/n_body.py \
+    time uv run python3 scripts/n_body_position.py \
     --data-dir data/n_body/ --n-train 128 --n-val 128 --n-test 128 -N 16 \
-    --total-time 1.5 \
-    --image-dir images/n_body/
+    --T-max 0.01 --n-bodies 3 \
+    --image-dir images/n_body/position/
     """
     parser = utils.get_common_parser()
 
@@ -1142,7 +1124,7 @@ def handleArgs() -> argparse.Namespace:
     )
     parser.add_argument("--dt", help="time increment for the simulation", type=float, default=0.01)
     parser.add_argument(
-        "--total-time", help="total time for the simulation to run", type=float, default=10
+        "--T-max", help="total time for the simulation to run", type=float, default=10.0
     )
     parser.add_argument(
         "--initial-mass",
@@ -1203,7 +1185,7 @@ if __name__ == "__main__":
         args.side_length,
         args.n_bodies,
         args.dt,
-        args.total_time,
+        args.T_max,
         args.n_train,
         args.n_val,
         args.n_test,
@@ -1264,19 +1246,19 @@ if __name__ == "__main__":
         #     ),
         #     "lr": 1e-2,  # tuned, overfits massively
         # },
-        {
-            **kwargs,
-            "model_name": "CNNDensity",
-            "model": CNNDensity(
-                args.D, 1, args.n_bodies, 64, n_hidden_conv=1, kernel_size=1, key=subkeys[1]
-            ),
-            "lr": 5e-2,  # tuned.
-        },
+        # {
+        #     **kwargs,
+        #     "model_name": "CNNDensity",
+        #     "model": CNNDensity(
+        #         args.D, 1, args.n_bodies, 64, n_hidden_conv=1, kernel_size=1, key=subkeys[1]
+        #     ),
+        #     "lr": 2e-2,  # tuned.
+        # },
         {
             **kwargs,
             "model_name": "EquivCNNDensity",
             "model": EquivCNNDensity(args.D, 1, args.n_bodies, 64, 1, conv_filters, key=subkeys[2]),
-            "lr": 5e-2,
+            "lr": 2e-2,
         },
         # {
         #     **kwargs,
