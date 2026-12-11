@@ -972,8 +972,6 @@ class EquivCNNDensity(eqx.Module):
             self.layers.append(
                 ginjax.layers.VectorNeuronNonlinear(mid_keys, D, activation_f, key=subkey2)
             )
-
-            # if i == 0:  # only include the layernorm in the first one
             self.layers.append(self.TransformerLayerNorm(conv_width))
 
         key, subkey = random.split(key)
