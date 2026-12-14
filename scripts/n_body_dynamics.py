@@ -221,17 +221,6 @@ def get_dataloaders(
     return train_dl, val_dl, test_dl
 
 
-# Training
-
-
-class MSE(training.Loss):
-    def __call__(
-        self: Self, x: Float[Array, "batch channels ..."], y: Float[Array, "batch channels ..."]
-    ) -> Float[Array, ""]:
-        # mean over batch, squared error over other stuff
-        return jnp.mean(jnp.sum((x - y) ** 2, axis=tuple(range(1, x.ndim))))
-
-
 # Models
 
 
@@ -387,8 +376,6 @@ def train_and_eval(
     is_wandb: bool = False,
     wandb_project: str = "",
     args: argparse.Namespace | None = None,
-    *,
-    key: PRNGKeyArray,
 ) -> tuple[Float[Array, ""], ...]:
     if is_wandb:
         assert wandb_project != "", "wandb_project must be provided when is_wandb=True"
@@ -396,12 +383,11 @@ def train_and_eval(
     train_dl, val_dl, test_dl = data
     assert isinstance(train_dl.dataset, NBodyDataset)
 
-    mapper = training.Mapper(MSE())
+    mapper = training.Mapper(training.MSE())
 
     model_name_extended = f"{model_name}_L{len(train_dl.dataset)}_e{epochs}"
 
-    key, subkey = random.split(key)
-    n_params = training.count_params(model, train_dl.dataset[0][0], subkey)
+    n_params = training.count_params(model)
     print(f"{model_name_extended} (lr:{lr:.0e}) params: {n_params:,}")
 
     model_path = model_dir / f"{model_name_extended}.eqx" if model_dir else None
@@ -453,7 +439,7 @@ def train_and_eval(
             jax.vmap(trained_model.predict_particles)
         )(test_x)
 
-        mse = MSE()(pred_positions[0, 0, -1], test_y[0, 0])
+        mse = training.MSE()(pred_positions[0, 0, -1], test_y[0, 0])
 
         nrows, ncols = 1, 3
         _, axs = plt.subplots(
@@ -647,7 +633,7 @@ if __name__ == "__main__":
 
             for model_kwargs in model_list:
                 key, subkey = random.split(key)
-                _, _, test_loss = train_and_eval(data, **model_kwargs, key=subkey)
+                _, _, test_loss = train_and_eval(data, **model_kwargs)
 
                 label = model_kwargs["model_name"]
                 if args.lr_range is not None:
