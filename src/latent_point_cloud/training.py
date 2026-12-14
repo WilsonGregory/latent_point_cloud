@@ -55,53 +55,19 @@ def load(filename: pathlib.Path, model: eqx.Module) -> tuple[eqx.Module, dict]:
 # ~~~~~~~~~~~~~~~~~~~~~~ Training Functions ~~~~~~~~~~~~~~~~~~~~~~
 
 
-def count_params(
-    model: eqx.Module,
-    example_x: PyTree[Array],
-    key: PRNGKeyArray,
-) -> int:
+def count_params(model: eqx.Module) -> int:
     """
-    Count the parameters that actually affect the model's output, using a gradient. This matches
-    what train updates (eqx.filter_value_and_grad over the floating point arrays), but leaves out
-    entries whose gradient is zero: arrays wrapped in jax.lax.stop_gradient (such as ginjax's fixed
-    invariant filters), arrays that are never used, and unused entries of used arrays (such as
-    decoder outputs that are sliced away).
-
-    The gradient is of <cotangent, model(x)> for a random input x and random cotangent, so a used
-    parameter's gradient is exactly zero only by coincidence. That coincidence is possible with
-    input-dependent flat regions (ReLU, max, argmax), but not with smooth activations like gelu.
+    Count the total number of entries in all the jax arrays in the model pytree. This includes every
+    array, including ones that are not trained, such as arrays wrapped in jax.lax.stop_gradient.
 
     args:
-        model: the model, called as model(x)
-        example_x: a single unbatched input, either one array or a pytree of arrays (such as a
-            tuple of an image and a time). Only its structure and shapes are used: every array is
-            replaced by standard normal values, so integer-valued inputs (such as indices) are not
-            supported.
-        key: key for the random input and cotangent
+        model: the model
 
     returns:
-        the number of parameter entries with a nonzero gradient
+        the sum of the sizes of all the jax arrays in the model
     """
-    x_key, cotangent_key = random.split(key)
-
-    # random input with the same structure and shapes as example_x
-    leaves, treedef = jax.tree_util.tree_flatten(example_x)
-    leaf_keys = random.split(x_key, len(leaves))
-    x = jax.tree_util.tree_unflatten(
-        treedef, [random.normal(k, jnp.shape(leaf)) for k, leaf in zip(leaf_keys, leaves)]
-    )
-
-    def inner_product(model: eqx.Module, x: PyTree[Float[Array, "..."]]) -> Float[Array, ""]:
-        assert callable(model)
-        out = model(x)
-        return jnp.sum(out * random.normal(cotangent_key, out.shape))
-
-    # filter_grad differentiates with respect to the floating point arrays of the model, the same
-    # arrays train updates. Every other leaf of the returned gradient tree is None, which
-    # tree_leaves skips.
-    grads = eqx.filter_grad(inner_product)(model, x)
-
-    return sum(int(jnp.count_nonzero(g)) for g in jax.tree_util.tree_leaves(grads))
+    leaves = jax.tree_util.tree_leaves(eqx.filter(model, eqx.is_array))
+    return sum(leaf.size for leaf in leaves)
 
 
 class Loss(ABC):
@@ -114,6 +80,14 @@ class Loss(ABC):
         """
         Simple loss function, takes in arrays x and y of variable shape, and returns an array of a single value.
         """
+
+
+class MSE(Loss):
+    def __call__(
+        self: Self, x: Float[Array, "batch channels ..."], y: Float[Array, "batch channels ..."]
+    ) -> Float[Array, ""]:
+        # mean over batch, squared error over other stuff
+        return jnp.mean(jnp.sum((x - y) ** 2, axis=tuple(range(1, x.ndim))))
 
 
 class Mapper:
