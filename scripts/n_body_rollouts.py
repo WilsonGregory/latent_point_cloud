@@ -705,24 +705,6 @@ def train_and_eval(
     test_loss = training.evaluate_loop(mapper, trained_model, test_dl)
     print(f"Test Loss: {test_loss}")
 
-    # print(jnp.mean(batched_test_loss))  # should match above
-    # print(jnp.min(batched_test_loss), jnp.max(batched_test_loss))
-    # # HERE: plot a histogram
-    # _, ax = plt.subplots(figsize=(6, 4))
-    # ax.hist(np.asarray(batched_test_loss), bins=50)
-    # ax.axvline(float(jnp.mean(batched_test_loss)), color="black", linestyle="--", label="mean")
-    # ax.set_xlabel("Test loss (position + velocity squared error)")
-    # ax.set_ylabel("Number of test samples")
-    # ax.set_title(f"{model_name_extended} test loss distribution")
-    # ax.legend()
-    # plt.tight_layout()
-
-    # if image_dir is not None:
-    #     plt.savefig(image_dir / f"{model_name_extended}_test_loss_hist.png")
-    # else:
-    #     plt.show()
-    # plt.close()
-
     if image_dir is not None:
         test_x, test_y = next(iter(test_dl))
         # test_x: (gpus, batch_per_gpu, past_steps, spatial)
@@ -739,6 +721,22 @@ def train_and_eval(
         # # collate a batch of 1 the same way test_dl does, shape (1, 1, ...) = (gpus, batch_per_gpu, ...)
         # test_x, test_y = training.tensor_to_jax(test_dl.collate_fn([test_dl.dataset[worst_idx]]))
         # # test_x, test_y = training.tensor_to_jax(test_x), training.tensor_to_jax(test_y)
+
+        # # HERE: plot a histogram
+        # _, ax = plt.subplots(figsize=(6, 4))
+        # ax.hist(np.asarray(batched_test_loss), bins=50)
+        # ax.axvline(float(jnp.mean(batched_test_loss)), color="black", linestyle="--", label="mean")
+        # ax.set_xlabel("Test loss (position + velocity squared error)")
+        # ax.set_ylabel("Number of test samples")
+        # ax.set_title(f"{model_name_extended} test loss distribution")
+        # ax.legend()
+        # plt.tight_layout()
+
+        # if image_dir is not None:
+        #     plt.savefig(image_dir / f"{model_name_extended}_test_loss_hist.png")
+        # else:
+        #     plt.show()
+        # plt.close()
 
         # Here!
         # Plot the predicted density field of each body, and the mass field, for each past step of
@@ -1010,9 +1008,3 @@ if __name__ == "__main__":
     for model_kwargs in model_list:
         key, subkey = random.split(key)
         _, _, test_loss = train_and_eval(data, **model_kwargs)
-
-# IDEAS:
-# Are the particles going out of bounds?
-# Can we add more restrictions on the transformer?
-# Can we handle the relative position better in the transformer?
-# look at some examples of ones performing well/badly and see whats happening
