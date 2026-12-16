@@ -203,7 +203,7 @@ class CNNDensity(eqx.Module):
             eqx.nn.Conv(D, in_c, out_c, kernel_size, padding="SAME", key=subkey)
         )
 
-    def __call__(self: Self, x: Float[Array, "in_c spatial"]) -> Float[Array, "n_particles D"]:
+    def __call__(self: Self, x: Float[Array, "in_c spatial"]) -> Float[Array, "n_bodies D"]:
         spatial_dims = x.shape[1:]
         assert spatial_dims == (spatial_dims[0],) * self.D, "spatial dims must be square"
 
@@ -213,16 +213,16 @@ class CNNDensity(eqx.Module):
 
         x = self.conv_layers[-1](x)
         assert x.shape == (self.n_bodies,) + spatial_dims
-        x = x.reshape(self.n_bodies, -1)  # (n_particles,spatial) -> (n_particles,spatial_flat)
+        x = x.reshape(self.n_bodies, -1)  # (n_bodies,spatial) -> (n_bodies,spatial_flat)
 
         # normalize it to a density, it adds to 1
-        density = jax.nn.softmax(x, axis=1)  # (n_particles,spatial_flat)
+        density = jax.nn.softmax(x, axis=1)  # (n_bodies,spatial_flat)
         grid = n_body.get_indices(spatial_dims)[1].reshape(-1, self.D)  # (spatial_flat,D)
-        return density @ grid  # (n_particles,D)
+        return density @ grid  # (n_bodies,D)
 
 
 class EquivCNNDensity(eqx.Module):
-    class EquivCNNNBlock(eqx.Module):
+    class EquivCNNBlock(eqx.Module):
         conv: ginjax.layers.ConvContract
         nonlinearity: ginjax.layers.VectorNeuronNonlinear | eqx.nn.Identity
         norm: ginjax.layers.LayerWrapper | eqx.nn.Identity
@@ -262,7 +262,7 @@ class EquivCNNDensity(eqx.Module):
     dt: float
     T_max: float
 
-    layers: list[EquivCNNNBlock]
+    layers: list[EquivCNNBlock]
     density_decode: ginjax.layers.ConvContract
     mass_decode: ginjax.layers.ConvContract
 
@@ -297,7 +297,7 @@ class EquivCNNDensity(eqx.Module):
         for i in range(len(sig_sequence) - 1):
             in_sig, out_sig = sig_sequence[i : i + 2]
             key, subkey = random.split(key)
-            self.layers.append(self.EquivCNNNBlock(D, in_sig, out_sig, activation_f, key=subkey))
+            self.layers.append(self.EquivCNNBlock(D, in_sig, out_sig, activation_f, key=subkey))
 
         key, subkey1, subkey2 = random.split(key, num=3)
         self.density_decode = ginjax.layers.ConvContract(
