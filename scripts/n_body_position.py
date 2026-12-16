@@ -2,12 +2,10 @@ import argparse
 import math
 import pathlib
 import time
-from collections.abc import Callable, Sequence
 from typing import Literal, Self
 
 import equinox as eqx
 import ginjax.geometric as geom
-import ginjax.layers
 import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
@@ -161,175 +159,54 @@ def get_dataloaders(
 
 
 class CNNDensity(eqx.Module):
-    D: int
-    n_bodies: int
-    activation_f: Callable
-
-    conv_layers: list[eqx.nn.Conv]
-    norm_layers: list[models.TransformerNorm]
-
-    def __init__(
-        self: Self,
-        D: int,
-        image_c: int,
-        n_bodies: int,
-        conv_width: int,
-        n_hidden_conv: int,
-        kernel_size: int | Sequence[int] = 3,
-        activation_f: Callable = jax.nn.gelu,
-        *,
-        key: PRNGKeyArray,
-    ) -> None:
-        self.D = D
-        self.n_bodies = n_bodies
-        self.activation_f = activation_f
-
-        key, subkey = random.split(key)
-        assert n_hidden_conv >= 1
-        layer_widths = [image_c] + [conv_width] * n_hidden_conv + [n_bodies]
-        self.conv_layers = []
-        self.norm_layers = []
-        for i in range(len(layer_widths) - 2):
-            in_c, out_c = layer_widths[i : i + 2]
-            key, subkey = random.split(key)
-            self.conv_layers.append(
-                eqx.nn.Conv(D, in_c, out_c, kernel_size, padding="SAME", key=subkey)
-            )
-            self.norm_layers.append(models.TransformerNorm(out_c, axis=0))
-
-        key, subkey = random.split(key)
-        in_c, out_c = layer_widths[-2:]
-        self.conv_layers.append(
-            eqx.nn.Conv(D, in_c, out_c, kernel_size, padding="SAME", key=subkey)
-        )
-
-    def __call__(self: Self, x: Float[Array, "in_c spatial"]) -> Float[Array, "n_bodies D"]:
-        spatial_dims = x.shape[1:]
-        assert spatial_dims == (spatial_dims[0],) * self.D, "spatial dims must be square"
-
-        # pass it through the conv layers
-        for conv, norm in zip(self.conv_layers[:-1], self.norm_layers):
-            x = norm(self.activation_f(conv(x)))
-
-        x = self.conv_layers[-1](x)
-        assert x.shape == (self.n_bodies,) + spatial_dims
-        x = x.reshape(self.n_bodies, -1)  # (n_bodies,spatial) -> (n_bodies,spatial_flat)
-
-        # normalize it to a density, it adds to 1
-        density = jax.nn.softmax(x, axis=1)  # (n_bodies,spatial_flat)
-        grid = n_body.get_indices(spatial_dims)[1].reshape(-1, self.D)  # (spatial_flat,D)
-        return density @ grid  # (n_bodies,D)
-
-
-class EquivCNNDensity(eqx.Module):
-    class EquivCNNBlock(eqx.Module):
-        conv: ginjax.layers.ConvContract
-        nonlinearity: ginjax.layers.VectorNeuronNonlinear | eqx.nn.Identity
-        norm: ginjax.layers.LayerWrapper | eqx.nn.Identity
-
-        def __init__(
-            self: Self,
-            D: int,
-            in_sig: geom.Signature,
-            out_sig: geom.Signature,
-            activation_f: Callable | None = jax.nn.gelu,
-            use_norm: bool = True,
-            *,
-            key: PRNGKeyArray,
-        ) -> None:
-
-            subkey1, subkey2 = random.split(key)
-            self.conv = ginjax.layers.ConvContract(in_sig, out_sig, conv_filters, key=subkey1)
-            if activation_f is None:
-                self.nonlinearity = eqx.nn.Identity()
-            else:
-                self.nonlinearity = ginjax.layers.VectorNeuronNonlinear(
-                    out_sig, D, activation_f, key=subkey2
-                )
-
-            if use_norm:
-                self.norm = ginjax.layers.LayerWrapper(
-                    models.TransformerNorm(out_sig[0][1], axis=0), out_sig
-                )
-            else:
-                self.norm = eqx.nn.Identity()
-
-        def __call__(self: Self, x: geom.MultiImage) -> geom.MultiImage:
-            return self.norm(self.nonlinearity(self.conv(x)))
+    """
+    A model which takes images as input and outputs the positions of the n bodies at some future
+    time. A CNN encoder computes n_bodies + 1 fields. The first n_bodies are normalized to spatial
+    densities and used with the grid positions to plot the positions. Then densities are then used
+    to generate a mass field which is the input to the n_body.integrate_over_time function to run
+    the n-body dynamics for some specified amount of time. This time should typically be short, or
+    the model will have a hard time learning it.
+    """
 
     D: int
     n_bodies: int
     dt: float
     T_max: float
 
-    layers: list[EquivCNNBlock]
-    density_decode: ginjax.layers.ConvContract
-    mass_decode: ginjax.layers.ConvContract
+    cnn_encoder: models.CNN | models.EquivCNN
 
     def __init__(
         self: Self,
         D: int,
-        image_c: int,
         n_bodies: int,
         dt: float,
         T_max: float,
-        conv_width: int,
-        n_hidden_conv: int,
-        conv_filters: geom.MultiImage,
-        activation_f: Callable = jax.nn.gelu,
-        *,
-        key: PRNGKeyArray,
+        cnn_encoder: models.CNN | models.EquivCNN,
     ) -> None:
         self.D = D
         self.n_bodies = n_bodies
         self.dt = dt
         self.T_max = T_max
-
-        in_keys = geom.Signature(((((), 0), image_c),))
-        mid_keys = geom.Signature(((((), 0), conv_width),))
-        density_keys = geom.Signature(((((), 0), n_bodies),))
-        mass_keys = geom.Signature(((((), 0), 1),))
-
-        assert n_hidden_conv >= 1
-        sig_sequence = [in_keys] + [mid_keys] * n_hidden_conv
-
-        self.layers = []
-        for i in range(len(sig_sequence) - 1):
-            in_sig, out_sig = sig_sequence[i : i + 2]
-            key, subkey = random.split(key)
-            self.layers.append(self.EquivCNNBlock(D, in_sig, out_sig, activation_f, key=subkey))
-
-        key, subkey1, subkey2 = random.split(key, num=3)
-        self.density_decode = ginjax.layers.ConvContract(
-            sig_sequence[-1], density_keys, conv_filters, key=subkey1
-        )
-        self.mass_decode = ginjax.layers.ConvContract(
-            sig_sequence[-1], mass_keys, conv_filters, key=subkey2
-        )
+        self.cnn_encoder = cnn_encoder
 
     def __call__(self: Self, x: Float[Array, "in_c spatial"]) -> Float[Array, "n_bodies D"]:
         spatial_dims = x.shape[1:]
-        x_multi_image = geom.MultiImage({((), 0): x}, self.D, is_torus=False)
 
-        # pass it through the conv layers
-        for layer in self.layers:
-            x_multi_image = layer(x_multi_image)
-
-        x_pos = self.density_decode(x_multi_image)[((), 0)]  # (n_bodies,spatial)
-        assert x_pos.shape == (self.n_bodies,) + spatial_dims
-        x_pos = x_pos.reshape(self.n_bodies, -1)  # (n_bodies,spatial) -> (n_bodies,spatial_flat)
+        x = self.cnn_encoder(x)
+        assert x.shape == (self.n_bodies + 1,) + spatial_dims
+        x = x.reshape(self.n_bodies + 1, -1)  # (n_bodies + 1, spatial_flat)
+        x_pos, x_mass = x[: self.n_bodies], x[-1]
 
         # normalize it to a density, it adds to 1
         density = jax.nn.softmax(x_pos, axis=1)  # (n_bodies,spatial_flat)
         grid = n_body.get_indices(spatial_dims)[1].reshape(-1, self.D)  # (spatial_flat,D)
         initial_positions = density @ grid  # (n_bodies,D)
 
-        mass_field = self.mass_decode(x_multi_image)[((), 0)]  # (1,spatial)
-        masses = density @ mass_field.ravel()  # could enforce positive, sum to 2 masses
+        masses = density @ x_mass.ravel()  # could enforce positive, sum to 2 masses
 
         velocities = jnp.zeros((self.n_bodies, self.D))  # I don't think there's a smarter way
 
-        positions, velocities, _, _ = n_body.integrate_over_time(
+        positions, _, _, _ = n_body.integrate_over_time(
             masses, initial_positions, velocities, self.dt, self.T_max
         )
 
@@ -446,7 +323,7 @@ def handleArgs() -> argparse.Namespace:
     A typical large rendered image run:
     time uv run python3 scripts/n_body_position.py \
     --data-dir data/n_body/ --n-train 128 --n-val 128 --n-test 128 \
-    --rendered -N 256 --n-bodies 3 --T-max 0.01 \
+    --rendered -N 64 --n-bodies 3 --T-max 0.01 \
     --image-dir images/n_body/position/rendered/
     """
     parser = utils.get_common_parser()
@@ -562,18 +439,28 @@ if __name__ == "__main__":
             {
                 **kwargs,
                 "model_name": "EquivCNNDensity",
-                "model": EquivCNNDensity(
+                "model": CNNDensity(
                     args.D,
-                    1,
                     args.n_bodies,
                     args.dt,
                     args.T_max,
-                    64,
-                    3,
-                    conv_filters,
-                    key=subkeys[2],
+                    models.EquivCNN(
+                        args.D, 1, args.n_bodies + 1, 64, 2, conv_filters, key=subkeys[0]
+                    ),
                 ),
                 "lr": 1e-3,  # tuned
+            },
+            {
+                **kwargs,
+                "model_name": "CNNDensity",
+                "model": CNNDensity(
+                    args.D,
+                    args.n_bodies,
+                    args.dt,
+                    args.T_max,
+                    models.CNN(args.D, 1, args.n_bodies + 1, 64, 2, key=subkeys[1]),
+                ),
+                "lr": 1e-3,  # untuned
             },
         ]
     else:
@@ -584,18 +471,28 @@ if __name__ == "__main__":
             {
                 **kwargs,
                 "model_name": "EquivCNNDensity",
-                "model": EquivCNNDensity(
+                "model": CNNDensity(
                     args.D,
-                    1,
                     args.n_bodies,
                     args.dt,
                     args.T_max,
-                    64,
-                    1,
-                    conv_filters,
-                    key=subkeys[2],
+                    models.EquivCNN(
+                        args.D, 1, args.n_bodies + 1, 64, 1, conv_filters, key=subkeys[0]
+                    ),
                 ),
-                "lr": 2e-2,
+                "lr": 2e-2,  # tuned
+            },
+            {
+                **kwargs,
+                "model_name": "EquivCNNDensity",
+                "model": CNNDensity(
+                    args.D,
+                    args.n_bodies,
+                    args.dt,
+                    args.T_max,
+                    models.CNN(args.D, 1, args.n_bodies + 1, 64, 1, kernel_size=1, key=subkeys[1]),
+                ),
+                "lr": 2e-2,  # tuned
             },
         ]
 
