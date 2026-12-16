@@ -1,11 +1,15 @@
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Self
 
 import equinox as eqx
+import ginjax.geometric as geom
+import ginjax.layers
 import jax
 import jax.numpy as jnp
 from jax import random
 from jaxtyping import Array, Float, PRNGKeyArray
+
+# Single Layers
 
 
 class SelfAttention(eqx.Module):
@@ -89,3 +93,159 @@ class TransformerNorm(eqx.Module):
         x_t = jnp.moveaxis(x, self.axis, -1)  # move axis to the end
         x_mapped = jax.vmap(self.layer_norm)(x_t.reshape(-1, self.width)).reshape(x_t.shape)
         return jnp.moveaxis(x_mapped, -1, self.axis)  # move channels back to axis
+
+
+# Larger Models
+
+
+class CNN(eqx.Module):
+    """
+    A simple CNN consisting of convolution blocks with nonlinearities and optionally transformer
+    norms.
+    """
+
+    class Block(eqx.Module):
+        conv: eqx.nn.Conv
+        nonlinearity: Callable | eqx.nn.Identity
+        norm: TransformerNorm | eqx.nn.Identity
+
+        def __init__(
+            self: Self,
+            D: int,
+            in_c: int,
+            out_c: int,
+            kernel_size: int | Sequence[int],
+            activation_f: Callable | None = jax.nn.gelu,
+            use_norm: bool = True,
+            *,
+            key: PRNGKeyArray,
+        ) -> None:
+            self.conv = eqx.nn.Conv(D, in_c, out_c, kernel_size, padding="SAME", key=key)
+            self.nonlinearity = eqx.nn.Identity() if activation_f is None else activation_f
+            self.norm = TransformerNorm(out_c, axis=0) if use_norm else eqx.nn.Identity()
+
+        def __call__(self: Self, x: Float[Array, "in_c spatial"]) -> Float[Array, "out_c spatial"]:
+            return self.norm(self.nonlinearity(self.conv(x)))
+
+    D: int
+
+    encoder: Block
+    layers: list[Block]
+    decoder: eqx.nn.Conv
+
+    def __init__(
+        self: Self,
+        D: int,
+        in_c: int,
+        out_c: int,
+        width: int,
+        n_hidden: int,
+        kernel_size: int | Sequence[int] = 3,
+        activation_f: Callable = jax.nn.gelu,
+        *,
+        key: PRNGKeyArray,
+    ) -> None:
+        self.D = D
+
+        key, subkey = random.split(key)
+        self.encoder = self.Block(D, in_c, width, kernel_size, activation_f, key=subkey)
+
+        self.layers = []
+        for _ in range(n_hidden):
+            key, subkey = random.split(key)
+            self.layers.append(self.Block(D, width, width, kernel_size, activation_f, key=subkey))
+
+        key, subkey = random.split(key)
+        self.decoder = eqx.nn.Conv(D, width, out_c, kernel_size, padding="SAME", key=subkey)
+
+    def __call__(self: Self, x: Float[Array, "in_c spatial"]) -> Float[Array, "out_c spatial"]:
+        x = self.encoder(x)
+        for layer in self.layers:
+            x = layer(x)
+
+        x = self.decoder(x)
+        return x
+
+
+class EquivCNN(eqx.Module):
+    class Block(eqx.Module):
+        conv: ginjax.layers.ConvContract
+        nonlinearity: ginjax.layers.VectorNeuronNonlinear | eqx.nn.Identity
+        norm: ginjax.layers.LayerWrapper | eqx.nn.Identity
+
+        def __init__(
+            self: Self,
+            D: int,
+            in_sig: geom.Signature,
+            out_sig: geom.Signature,
+            conv_filters: geom.MultiImage,
+            activation_f: Callable | None = jax.nn.gelu,
+            use_norm: bool = True,
+            *,
+            key: PRNGKeyArray,
+        ) -> None:
+
+            subkey1, subkey2 = random.split(key)
+            self.conv = ginjax.layers.ConvContract(in_sig, out_sig, conv_filters, key=subkey1)
+            if activation_f is None:
+                self.nonlinearity = eqx.nn.Identity()
+            else:
+                self.nonlinearity = ginjax.layers.VectorNeuronNonlinear(
+                    out_sig, D, activation_f, key=subkey2
+                )
+
+            if use_norm:
+                self.norm = ginjax.layers.LayerWrapper(
+                    TransformerNorm(out_sig[0][1], axis=0), out_sig
+                )
+            else:
+                self.norm = eqx.nn.Identity()
+
+        def __call__(self: Self, x: geom.MultiImage) -> geom.MultiImage:
+            return self.norm(self.nonlinearity(self.conv(x)))
+
+    D: int
+
+    encoder: Block
+    layers: list[Block]
+    decoder: ginjax.layers.ConvContract
+
+    def __init__(
+        self: Self,
+        D: int,
+        in_c: int,
+        out_c: int,
+        width: int,
+        n_hidden: int,
+        conv_filters: geom.MultiImage,
+        activation_f: Callable = jax.nn.gelu,
+        *,
+        key: PRNGKeyArray,
+    ) -> None:
+        self.D = D
+
+        in_sig = geom.Signature(((((), 0), in_c),))
+        mid_sig = geom.Signature(((((), 0), width),))
+        out_sig = geom.Signature(((((), 0), out_c),))
+
+        key, subkey = random.split(key)
+        self.encoder = self.Block(D, in_sig, mid_sig, conv_filters, activation_f, key=subkey)
+
+        self.layers = []
+        for _ in range(n_hidden):
+            key, subkey = random.split(key)
+            self.layers.append(
+                self.Block(D, mid_sig, mid_sig, conv_filters, activation_f, key=subkey)
+            )
+
+        key, subkey = random.split(key)
+        self.decoder = ginjax.layers.ConvContract(mid_sig, out_sig, conv_filters, key=subkey)
+
+    def __call__(self: Self, x: Float[Array, "in_c spatial"]) -> Float[Array, "out_c spatial"]:
+        x_multi_image = geom.MultiImage({((), 0): x}, self.D, is_torus=False)
+        x_multi_image = self.encoder(x_multi_image)
+        for layer in self.layers:
+            x_multi_image = layer(x_multi_image)
+
+        x_multi_image = self.decoder(x_multi_image)
+        return x_multi_image[((), 0)]

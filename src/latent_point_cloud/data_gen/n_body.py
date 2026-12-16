@@ -74,32 +74,57 @@ def render_bodies(
     N: int = 256,
     radius_px: float = 3.0,
     extent: float = 1.0,
+    style: Literal["clip", "gaussian"] = "clip",
 ) -> Float[Array, " spatial"]:
     """
     Render the bodies at a single timestep as an image of shape (N, N), without matplotlib. The
     pixel centers are the grid from get_indices((N, N), extent), so the first and last pixel
     centers sit exactly on -extent and extent and the spacing is 2 * extent / (N - 1). Only the
-    first two coordinates of each position are used. Each body is a disk of radius `radius_px` pixels whose value is the body's
-    mass everywhere inside it. The edge is antialiased over one pixel: a pixel's value ramps
-    linearly from the full mass to 0 as its center goes from half a pixel inside the circle to half
-    a pixel outside. Overlapping bodies add linearly, so where disks overlap the value is the sum of
-    their masses. The axes follow the ginjax / get_indices "ij" convention: axis 0 is x and axis 1
+    first two coordinates of each position are used. How each body is drawn depends on `style`:
+
+    - "clip": a disk of radius `radius_px` pixels whose value is the body's mass everywhere inside
+      it. The edge is antialiased over one pixel: a pixel's value ramps linearly from the full mass
+      to 0 as its center goes from half a pixel inside the circle to half a pixel outside. The
+      gradient with respect to positions comes only from the antialiased edge pixels.
+    - "gaussian": a Gaussian bump whose peak value is the body's mass, with standard deviation
+      radius_px pixels, cut off at `radius_px`. The gaussian's value at `radius_px` is subtracted
+      and the result rescaled so the peak is still the mass, so the value falls continuously to 0
+      at `radius_px` and is 0 outside it. The gradient with respect to positions comes from every
+      pixel inside the cutoff, and is 0 outside it.
+
+    Overlapping bodies add linearly, so where bodies overlap the value is the sum of their
+    contributions. The axes follow the ginjax / get_indices "ij" convention: axis 0 is x and axis 1
     is y, both increasing with the index, so img[i, j] is the pixel at (x_i, y_j). This is not the
     (row, column) convention of imshow; plot with plot_image (GeometricImage.plot), which handles
     the ordering. Pure JAX, so it can be jitted, vmapped, and differentiated with respect to masses
-    and positions. The gradient with respect to positions comes only from the antialiased edge
-    pixels.
+    and positions. `style` must be a static Python string, not a traced value.
     """
-    _, grid = get_indices((N, N), extent)  # (N, N, 2), grid[i, j] = (x_i, y_j)
+    n_bodies, D = positions.shape
+    _, grid = get_indices((N,) * D, extent)  # (spatial, D)
     pixel_size = 2 * extent / (N - 1)  # spacing of the linspace grid in coordinates
 
-    # offsets from each body to each pixel center, in pixel units, (n_points, N, N, 2)
-    offsets = (grid[None] - positions[:, None, None, :2]) / pixel_size
-    # clamp before the sqrt so its gradient stays finite when a body sits exactly on a pixel center
-    dist = jnp.sqrt(jnp.maximum(jnp.sum(offsets**2, axis=-1), 1e-12))  # (n_points, N, N)
-    # 1 inside the disk, 0 outside, with a linear ramp one pixel wide across the edge
-    disks = jnp.clip(radius_px - dist + 0.5, 0.0, 1.0)
-    return jnp.einsum("n,nxy->xy", masses, disks)
+    # offsets from each body to each pixel center, in pixel units
+    positions = positions.reshape((n_bodies,) + (1,) * D + (D,))
+    offsets = (grid[None] - positions) / pixel_size  # (n_points, spatial, D)
+    dist_sq = jnp.sum(offsets**2, axis=-1)  # (n_points, spatial)
+
+    if style == "clip":
+        # clamp before the sqrt so its gradient stays finite when a body sits exactly on a pixel
+        # center
+        dist = jnp.sqrt(jnp.maximum(dist_sq, 1e-12))  # (n_points, spatial)
+        # 1 inside the disk, 0 outside, with a linear ramp one pixel wide across the edge
+        bodies = jnp.clip(radius_px - dist + 0.5, 0.0, 1.0)
+    elif style == "gaussian":
+        sigma = radius_px  # in pixels
+        bodies = jnp.exp(-dist_sq / (2 * sigma**2))  # 1 at the center
+        # Subtract the value at radius_px so the gaussian goes continuously to 0 there, clip to 0
+        # outside it, then rescale so the peak is still 1.
+        edge = jnp.exp(-(radius_px**2) / (2 * sigma**2))
+        bodies = jnp.maximum(bodies - edge, 0.0) / (1 - edge)
+    else:
+        raise ValueError(f"render_bodies: style must be clip or gaussian, got {style}")
+
+    return jnp.einsum("n,n...->...", masses, bodies)
 
 
 def plot_pos(

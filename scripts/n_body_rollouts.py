@@ -2,12 +2,11 @@ import argparse
 import math
 import pathlib
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Literal, Self
 
 import equinox as eqx
 import ginjax.geometric as geom
-import ginjax.layers
 import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
@@ -49,8 +48,9 @@ class NBodyDataset(Dataset):
     future_steps: int
 
     masses: Float[Array, "n_samples n_bodies"]
-    positions: Float[Array, "n_samples n_bodies D"]
-    velocities: Float[Array, "n_samples n_bodies D"]
+    positions: Float[Array, "n_samples timesteps n_bodies D"]
+    velocities: Float[Array, "n_samples timesteps n_bodies D"]
+    images: Float[Array, "n_samples timesteps spatial"]
 
     def __init__(
         self: Self,
@@ -90,7 +90,7 @@ class NBodyDataset(Dataset):
         _, masses, positions, velocities, _, _ = n_body.get_data(
             root,
             D,
-            ("uniform-cloud", initial_extent),
+            self.initial_position,
             n_simulation_traj,
             n_bodies,
             total_mass,
@@ -118,14 +118,24 @@ class NBodyDataset(Dataset):
         )
         assert self.samples_per_traj >= 1
 
+        vmap_render = eqx.filter_vmap(
+            jax.vmap(n_body.render_bodies, in_axes=(None, 0, None, None, None, None))
+        )
+        # (n_simulation_traj,timesteps,spatial)
+        self.images = vmap_render(masses, positions, N, 2, 1.0, "clip")
+
     def __len__(self: Self) -> int:
         return self.n_simulation_traj * self.samples_per_traj
 
-    def __getitem__(self: Self, idx: int) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray]]:
+    def __getitem__(
+        self: Self, idx: int
+    ) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray, np.ndarray]]:
         """
         returns:
-            tuple of input images of shape (past_steps,spatial) and ouptut positions and velocities
-            each of shape (future_steps,n_bodies,D)
+            tuple of input images of shape (past_steps,spatial) and output
+            masses: (n_bodies,)
+            positions: (future_steps,n_bodies,D)
+            velocities: (future_steps,n_bodies,D)
         """
         # output as numpy array to be handled automatically by pytorch's dataloader
         traj_idx, int_step_start = divmod(idx, self.samples_per_traj)
@@ -133,11 +143,7 @@ class NBodyDataset(Dataset):
         imgs = []
         for i in range(self.past_steps):
             step_idx = int_step_start + self.int_steps_per_em_step * i
-            imgs.append(
-                n_body.render_bodies(
-                    self.masses[traj_idx], self.positions[traj_idx, step_idx], self.N
-                )
-            )
+            imgs.append(self.images[traj_idx, step_idx])
 
         rollout_positions = []
         rollout_velocities = []
@@ -146,13 +152,30 @@ class NBodyDataset(Dataset):
             rollout_positions.append(self.positions[traj_idx, step_idx])
             rollout_velocities.append(self.velocities[traj_idx, step_idx])
 
-        return np.stack(imgs), (np.stack(rollout_positions), np.stack(rollout_velocities))
+        return np.stack(imgs), (
+            np.array(self.masses[traj_idx]),
+            np.stack(rollout_positions),
+            np.stack(rollout_velocities),
+        )
+
+    def __str__(self: Self) -> str:
+        return n_body.get_data_name(
+            self.D,
+            self.initial_position,
+            self.n_simulation_traj,
+            self.n_bodies,
+            self.initial_mass,
+            self.initial_velocity,
+            self.integrator_dt,
+            self.T_max,
+        )
 
 
 def get_dataloaders(
     data_dir: pathlib.Path,
     D: int,
     N: int,
+    initial_extent: float,
     n_bodies: int,
     dt: float,
     T_max: float,
@@ -174,7 +197,7 @@ def get_dataloaders(
         data_dir / "train",
         D,
         N,
-        0.5,
+        initial_extent,
         n_train,
         n_bodies,
         total_mass,
@@ -191,7 +214,7 @@ def get_dataloaders(
         data_dir / "val",
         D,
         N,
-        0.5,
+        initial_extent,
         n_val,
         n_bodies,
         total_mass,
@@ -208,7 +231,7 @@ def get_dataloaders(
         data_dir / "test",
         D,
         N,
-        0.5,
+        initial_extent,
         n_test,
         n_bodies,
         total_mass,
@@ -233,31 +256,54 @@ def get_dataloaders(
 # Training
 
 
-class PositionVelocityMapper(training.Mapper):
+class MassPosVelMapper(training.Mapper):
+    mass_in_loss: bool
+
+    def __init__(
+        self: Self, losses: training.Loss | Sequence[training.Loss], mass_in_loss: bool
+    ) -> None:
+        """
+        Constructor, takes a list of losses.
+
+        args:
+            losses: a sequence of losses, must be at least 1
+        """
+        super().__init__(losses)
+        self.mass_in_loss = mass_in_loss
+
     @eqx.filter_jit
     def __call__(
         self: Self,
         model: eqx.Module,
         x: Float[Array, "batch spatial"],
-        y: tuple[Float[Array, "batch n_bodies D"], Float[Array, "batch n_bodies D"]],
+        y: tuple[
+            Float[Array, "batch n_bodies"],
+            Float[Array, "batch n_bodies D"],
+            Float[Array, "batch n_bodies D"],
+        ],
     ) -> Float[Array, ""]:
         """
         Equivalent of the map_and_loss function.
         """
-        y_pos, y_vel = y
-        pred_pos, pred_vel = self.map(model, x)
+        y_mass, y_pos, y_vel = y
+        pred_mass, pred_pos, pred_vel = self.map(model, x)
         # loss is the sum of the loss of the position and velocity. This makes sense for MSE, does
         # it still make sense for a relative error measure?
-        loss_outputs = [loss_f(pred_pos, y_pos) + loss_f(pred_vel, y_vel) for loss_f in self.losses]
-
-        # if we aren't reducing the batch dimension, we don't want to squeeze it out
-        loss_outputs = jnp.stack(loss_outputs, axis=-1)
-        if len(self.losses) == 1:
-            squeeze_outputs = jnp.squeeze(loss_outputs, axis=0)
+        if self.mass_in_loss:
+            loss_outputs = [
+                loss_f(pred_mass, y_mass) + loss_f(pred_pos, y_pos) + loss_f(pred_vel, y_vel)
+                for loss_f in self.losses
+            ]
         else:
-            squeeze_outputs = loss_outputs
+            loss_outputs = [
+                loss_f(pred_pos, y_pos) + loss_f(pred_vel, y_vel) for loss_f in self.losses
+            ]
 
-        return squeeze_outputs
+        loss_outputs = jnp.stack(loss_outputs, axis=-1)
+        if len(self.losses) == 1:  # squeeze out losses if there is just 1
+            loss_outputs = jnp.squeeze(loss_outputs, axis=-1)  # () or (batch,)
+
+        return loss_outputs  # (), (batch,), (losses,), or (batch,losses)
 
 
 # Models
@@ -266,16 +312,24 @@ class PositionVelocityMapper(training.Mapper):
 class ZeroBaseline(eqx.Module):
     D: int
     n_bodies: int
+    total_mass: float
 
-    def __init__(self: Self, D: int, n_bodies: int) -> None:
+    def __init__(self: Self, D: int, n_bodies: int, total_mass: float) -> None:
         self.D = D
         self.n_bodies = n_bodies
+        self.total_mass = total_mass
 
     def __call__(
         self: Self, x: Float[Array, "in_c spatial"], n_steps: int = 1
-    ) -> tuple[Float[Array, "n_steps n_bodies D"], Float[Array, "n_steps n_bodies D"]]:
-        return jnp.zeros((n_steps, self.n_bodies, self.D)), jnp.zeros(
-            (n_steps, self.n_bodies, self.D)
+    ) -> tuple[
+        Float[Array, " n_bodies"],
+        Float[Array, "n_steps n_bodies D"],
+        Float[Array, "n_steps n_bodies D"],
+    ]:
+        return (
+            jnp.ones(self.n_bodies) * (self.total_mass / self.n_bodies),
+            jnp.zeros((n_steps, self.n_bodies, self.D)),
+            jnp.zeros((n_steps, self.n_bodies, self.D)),
         )
 
 
@@ -456,55 +510,18 @@ class TemporalPointCloudTransformer(eqx.Module):
         return jax.vmap(self.decoder)(jax.vmap(self.out_norm)(x))  # (n_points,out_c)
 
 
-class TransformerLayerNorm(eqx.Module):
-    width: int
-    layer_norm: eqx.nn.LayerNorm
+class DensityDynamicsModel(eqx.Module):
+    """
+    A model which takes multiple past steps of image inputs and outputs the positions of the n
+    bodies at some future time. An identical CNN encoder is run on each input image and outputs
+    n_bodies + 1 fields. The first n_bodies are normalized to spatial densities and used with
+    the grid positions to plot the positions. Then densities are then used to generate a mass field.
 
-    def __init__(self: Self, sig: geom.Signature) -> None:
-        assert len(sig) == 1 and sig[0][0] == ((), 0), (
-            f"TransformerLayerNorm only works for scalar images, got sig={sig}"
-        )
-        width = sig[0][1]
-        self.width = width
-        self.layer_norm = eqx.nn.LayerNorm(width)
-
-    def __call__(self: Self, x_multi_image: geom.MultiImage) -> geom.MultiImage:
-        x = x_multi_image[((), 0)].reshape(self.width, -1).T  # (spatial_flat,width)
-        # (width,spatial)
-        x = jax.vmap(self.layer_norm)(x).T.reshape((self.width,) + x_multi_image.get_spatial_dims())
-        return geom.MultiImage({((), 0): x}, x_multi_image.D, x_multi_image.is_torus)
-
-
-class EquivCNNDensity(eqx.Module):
-    class EquivCNNNBlock(eqx.Module):
-        conv: ginjax.layers.ConvContract
-        nonlinearity: ginjax.layers.VectorNeuronNonlinear | eqx.nn.Identity
-        norm: TransformerLayerNorm | eqx.nn.Identity
-
-        def __init__(
-            self: Self,
-            D: int,
-            in_sig: geom.Signature,
-            out_sig: geom.Signature,
-            activation_f: Callable | None = jax.nn.gelu,
-            use_norm: bool = True,
-            *,
-            key: PRNGKeyArray,
-        ) -> None:
-
-            subkey1, subkey2 = random.split(key)
-            self.conv = ginjax.layers.ConvContract(in_sig, out_sig, conv_filters, key=subkey1)
-            if activation_f is None:
-                self.nonlinearity = eqx.nn.Identity()
-            else:
-                self.nonlinearity = ginjax.layers.VectorNeuronNonlinear(
-                    out_sig, D, activation_f, key=subkey2
-                )
-
-            self.norm = TransformerLayerNorm(out_sig) if use_norm else eqx.nn.Identity()
-
-        def __call__(self: Self, x: geom.MultiImage) -> geom.MultiImage:
-            return self.norm(self.nonlinearity(self.conv(x)))
+    The position and masses are then input to a transformer model to compute the velocity of each
+    body at the final input step. The final positions, velocities, and masses are then input to the
+    exact n_body.integrate_over_time function to run the n-body dynamics for some specified amount
+    of time. Again, the time should be relatively short or the model will struggle to learn it.
+    """
 
     D: int
     n_bodies: int
@@ -512,26 +529,18 @@ class EquivCNNDensity(eqx.Module):
     T_max: float
     emulator_dt: float
 
-    layers: list[EquivCNNNBlock]
-    density_decode: ginjax.layers.ConvContract
-    mass_decode: ginjax.layers.ConvContract
+    cnn_encoder: models.EquivCNN | models.CNN
     velocity_predictor: TemporalPointCloudTransformer
 
     def __init__(
         self: Self,
         D: int,
-        image_c: int,
         n_bodies: int,
         integrator_dt: float,
         T_max: float,
         emulator_dt: float,
-        conv_width: int,
-        n_hidden_conv: int,
-        conv_filters: geom.MultiImage,
+        cnn_encoder: models.EquivCNN | models.CNN,
         velocity_predictor: TemporalPointCloudTransformer,
-        activation_f: Callable = jax.nn.gelu,
-        *,
-        key: PRNGKeyArray,
     ) -> None:
         self.D = D
         self.n_bodies = n_bodies
@@ -539,59 +548,28 @@ class EquivCNNDensity(eqx.Module):
         self.T_max = T_max
         self.emulator_dt = emulator_dt
 
-        input_sig = geom.Signature(((((), 0), image_c),))
-        mid_sig = geom.Signature(((((), 0), conv_width),))
-        density_sig = geom.Signature(((((), 0), n_bodies),))
-        mass_sig = geom.Signature(((((), 0), 1),))
-
-        assert n_hidden_conv >= 1
-        sig_sequence = [input_sig] + [mid_sig] * n_hidden_conv
-
-        self.layers = []
-        for i in range(len(sig_sequence) - 1):
-            in_sig, out_sig = sig_sequence[i : i + 2]
-
-            key, subkey = random.split(key)
-            self.layers.append(self.EquivCNNNBlock(D, in_sig, out_sig, activation_f, key=subkey))
-
-        key, subkey1, subkey2 = random.split(key, num=3)
-        self.density_decode = ginjax.layers.ConvContract(
-            sig_sequence[-1], density_sig, conv_filters, key=subkey1
-        )
-        self.mass_decode = ginjax.layers.ConvContract(
-            sig_sequence[-1], mass_sig, conv_filters, key=subkey2
-        )
-
+        self.cnn_encoder = cnn_encoder
         self.velocity_predictor = velocity_predictor
 
     def forward_image(
-        self: Self, x: Float[Array, " spatial"]
+        self: Self, x: Float[Array, "in_c spatial"]
     ) -> tuple[Float[Array, " n_bodies"], Float[Array, "n_bodies D"]]:
         """
         For a single image, compute the masses and positions of the particles
         """
-        spatial_dims = x.shape
+        spatial_dims = x.shape[1:]
 
-        x_multi_image = geom.MultiImage({((), 0): x[None]}, self.D, is_torus=False)
-
-        # pass it through the conv layers
-        for layer in self.layers:
-            x_multi_image = layer(x_multi_image)
-
-        x_pos = self.density_decode(x_multi_image)[((), 0)]  # (n_bodies,spatial)
-        x_pos = x_pos.reshape(len(x_pos), -1)  # (n_bodies,spatial_flat)
+        x = self.cnn_encoder(x)
+        assert x.shape == (self.n_bodies + 1,) + spatial_dims
+        x = x.reshape(self.n_bodies + 1, -1)  # (n_bodies + 1, spatial_flat)
+        x_pos, x_mass = x[: self.n_bodies], x[-1]
 
         # normalize it to a density, it adds to 1
         density = jax.nn.softmax(x_pos, axis=1)  # (n_bodies,spatial_flat)
-        grid_positions = n_body.get_indices(spatial_dims)[1].reshape(-1, self.D)  # (spatial_flat,D)
-        initial_positions = density @ grid_positions  # (n_bodies,D)
+        grid = n_body.get_indices(spatial_dims)[1].reshape(-1, self.D)  # (spatial_flat,D)
+        initial_positions = density @ grid  # (n_bodies,D)
 
-        mass_field = self.mass_decode(x_multi_image)[((), 0)]  # (1,spatial)
-        masses = density @ mass_field.reshape(-1)
-        # TODO: do I want to set these constraints on the masses?
-        # masses = density @ jax.nn.softplus(mass_field.reshape(-1))  # positive masses
-        # masses = masses * (self.total_mass / jnp.sum(masses))  # this feels slightly like cheating?
-
+        masses = density @ x_mass.ravel()  # (n_bodies,)
         return masses, initial_positions
 
     def predict_velocity(
@@ -623,8 +601,11 @@ class EquivCNNDensity(eqx.Module):
         Float[Array, "T_max*future_steps n_bodies D"],
     ]:
         # (past_steps,n_bodies), (past_steps,n_bodies,D)
-        masses, initial_positions = jax.vmap(self.forward_image)(x)
-        masses = jnp.mean(masses, axis=0)  # assume that masses do not vary over time
+        # Instead of treating each past_step as a channel into the CNN, we apply the same CNN to
+        # each past step to independently deduce their masses and positions.
+        masses, initial_positions = jax.vmap(self.forward_image)(x[:, None])
+        # each image corresponds to the same n_bodies, and we assume masses are constant in time
+        masses = jnp.mean(masses, axis=0)
 
         # this is the velocity at the most recent past step
         initial_velocities = self.predict_velocity(masses, initial_positions)
@@ -641,15 +622,19 @@ class EquivCNNDensity(eqx.Module):
         return masses, positions, velocities, accelerations
 
     def __call__(
-        self: Self, x: Float[Array, "in_c spatial"], n_steps: int = 1
-    ) -> tuple[Float[Array, "n_steps n_bodies D"], Float[Array, "n_steps n_bodies D"]]:
+        self: Self, x: Float[Array, "past_steps spatial"], n_steps: int = 1
+    ) -> tuple[
+        Float[Array, " n_bodies"],
+        Float[Array, "n_steps n_bodies D"],
+        Float[Array, "n_steps n_bodies D"],
+    ]:
         if n_steps != 1:
             raise NotImplementedError(
                 f"EquivCNNDensity::__call__: n_steps must be 1, got {n_steps}"
             )
 
-        _, positions, velocities, _ = self.predict_particles(x, n_steps)
-        return positions[-n_steps:], velocities[-n_steps:]  # the last position
+        masses, positions, velocities, _ = self.predict_particles(x, n_steps)
+        return masses, positions[-n_steps:], velocities[-n_steps:]  # the last position
 
 
 def train_and_eval(
@@ -659,6 +644,7 @@ def train_and_eval(
     lr: float,
     batch_size: int,
     epochs: int,
+    mass_in_loss: bool,
     model_dir: pathlib.Path | None = None,
     overwrite_save_model: bool = False,
     image_dir: pathlib.Path | None = None,
@@ -674,7 +660,7 @@ def train_and_eval(
     train_dl, val_dl, test_dl = data
     assert isinstance(train_dl.dataset, NBodyDataset)
 
-    mapper = PositionVelocityMapper(training.MSE())
+    mapper = MassPosVelMapper(training.MSE(), mass_in_loss)
 
     model_name_extended = f"{model_name}_L{len(train_dl.dataset)}_e{epochs}"
 
@@ -721,34 +707,104 @@ def train_and_eval(
 
     if image_dir is not None:
         test_x, test_y = next(iter(test_dl))
+        # test_x: (gpus, batch_per_gpu, past_steps, spatial)
+        # test_y: (gpus, batch_per_gpu, future_steps, n_bodies, D), (gpus, batch_per_gpu, future_steps, n_bodies, D)
         test_x, test_y = training.tensor_to_jax(test_x), training.tensor_to_jax(test_y)
-        assert callable(trained_model)
-        assert isinstance(trained_model, EquivCNNDensity)  # tmp
-        D, n_bodies = trained_model.D, trained_model.n_bodies
+
+        # # Plot the test sample with the highest loss instead of the first one. test_dl is not
+        # # shuffled, so the index into batched_test_loss is the index into test_dl.dataset.
+        # batched_test_loss = training.batched_evaluate_loop(
+        #     MassPosVelMapper(training.BatchedMSE(), mass_in_loss), trained_model, test_dl
+        # )
+        # worst_idx = int(jnp.argmax(batched_test_loss))
+        # print(f"Plotting worst test sample {worst_idx}, loss: {batched_test_loss[worst_idx]:.3e}")
+        # # collate a batch of 1 the same way test_dl does, shape (1, 1, ...) = (gpus, batch_per_gpu, ...)
+        # test_x, test_y = training.tensor_to_jax(test_dl.collate_fn([test_dl.dataset[worst_idx]]))
+        # # test_x, test_y = training.tensor_to_jax(test_x), training.tensor_to_jax(test_y)
+
+        # # HERE: plot a histogram
+        # _, ax = plt.subplots(figsize=(6, 4))
+        # ax.hist(np.asarray(batched_test_loss), bins=50)
+        # ax.axvline(float(jnp.mean(batched_test_loss)), color="black", linestyle="--", label="mean")
+        # ax.set_xlabel("Test loss (position + velocity squared error)")
+        # ax.set_ylabel("Number of test samples")
+        # ax.set_title(f"{model_name_extended} test loss distribution")
+        # ax.legend()
+        # plt.tight_layout()
+
+        # if image_dir is not None:
+        #     plt.savefig(image_dir / f"{model_name_extended}_test_loss_hist.png")
+        # else:
+        #     plt.show()
+        # plt.close()
+
+        # Here!
+        # Plot the predicted density field of each body, and the mass field, for each past step of
+        # the first test sample. This repeats the steps of DensityDynamicsModel.forward_image,
+        # because forward_image only returns the masses and positions.
+        assert isinstance(trained_model, DensityDynamicsModel)
+        n_bodies = trained_model.n_bodies
+        assert args is not None
+        nrows, ncols = args.past_steps, n_bodies + 1
+        _, axs = plt.subplots(
+            nrows,
+            ncols,
+            figsize=(5 * ncols, 5 * nrows),
+            subplot_kw={"box_aspect": 1},
+            squeeze=False,
+        )
+        for i in range(args.past_steps):
+            img = test_x[0, 0, i]  # (spatial)
+            fields = trained_model.cnn_encoder(img[None])  # (n_bodies + 1, spatial)
+            # softmax over the flattened spatial dims, same as forward_image
+            densities = jax.nn.softmax(fields[:n_bodies].reshape(n_bodies, -1), axis=1).reshape(
+                (n_bodies,) + img.shape
+            )
+            for b in range(n_bodies):
+                n_body.plot_image(axs[i, b], densities[b], f"step {i}, body {b} density")
+            n_body.plot_image(axs[i, n_bodies], fields[-1], f"step {i}, mass field")
+
+        plt.savefig(image_dir / f"{model_name}_{test_dl.dataset}_densities.png")
+        plt.close()
+
+        assert isinstance(trained_model, DensityDynamicsModel)  # tmp
         # shape (gpus, batch_per_gpu, ...)
         pred_masses, pred_positions, pred_velocities, pred_accelerations = jax.vmap(
             jax.vmap(trained_model.predict_particles)
         )(test_x)
 
-        mse = training.MSE()(pred_positions[0, 0, -1], test_y[0, 0])
+        mass_mse = training.MSE()(pred_masses[0, 0, None], test_y[0][0, 0, None])
+        pos_mse = training.MSE()(pred_positions[0, 0, -1:], test_y[1][0, 0, -1:])
+        vel_mse = training.MSE()(pred_velocities[0, 0, -1:], test_y[2][0, 0, -1:])
 
-        nrows, ncols = 1, 3
+        assert args is not None
+        nrows, ncols = 1, args.past_steps + 2
         _, axs = plt.subplots(
             nrows, ncols, figsize=(5 * ncols, 5 * nrows), subplot_kw={"box_aspect": 1}
         )
-        n_body.plot_image(axs[0], test_x[0][0, 0, 0], "input image")
+        for i in range(args.past_steps):
+            n_body.plot_image(axs[i], test_x[0, 0, i], f"input image {i}")
+
+        # maybe should use render image here instead?
         n_body.plot_bodies(
-            axs[1], D, 0, jnp.ones(n_bodies), test_y[0, 0, None], None, None, "truth"
+            axs[args.past_steps],
+            trained_model.D,
+            0,
+            test_y[0][0, 0],
+            test_y[1][0, 0, 0, None],
+            test_y[2][0, 0, 0, None],
+            None,
+            "truth",
         )
         n_body.plot_bodies(
-            axs[2],
-            D,
+            axs[args.past_steps + 1],
+            trained_model.D,
             0,
             pred_masses[0, 0],  # predicted masses are bad
             pred_positions[0, 0, -1:],
+            pred_velocities[0, 0, -1:],
             None,
-            None,
-            f"{model_name} prediction (mse: {mse:.3e})",
+            f"{model_name} (m,p,v: {mass_mse:.2e},{pos_mse:.2e},{vel_mse:.2e})",
         )
 
         plt.savefig(image_dir / f"{model_name}_{test_dl.dataset}_sample_out.png")
@@ -772,15 +828,21 @@ def handleArgs() -> argparse.Namespace:
     """
     time uv run python3 scripts/n_body_rollouts.py \
     --data-dir data/n_body/ --n-train 128 --n-val 128 --n-test 128 \
-    --n-bodies 3 --initial-mass uniform \
+    -N 64 --n-bodies 3 --initial-mass uniform \
     --T-max 0.1 --dt 0.01 --emulator-dt 0.02 --past-steps 2 \
-    --image-dir images/n_body/dynamics/
+    --image-dir images/n_body/dynamics/ --model-dir data/n_body/runs/dynamics/
     """
     parser = utils.get_common_parser()
 
     # Data generation
     parser.add_argument("-D", help="the dimension of the space", type=int, default=2)
     parser.add_argument("-N", "--side-length", help="image side lengths", type=int, default=256)
+    parser.add_argument(
+        "--initial-extent",
+        help="bounding box to generate the initial points inside, up to 1.0. Defaults to 0.75.",
+        type=float,
+        default=0.75,
+    )
     parser.add_argument(
         "--n-bodies", help="number of bodies to orbit each other", type=int, default=10
     )
@@ -819,6 +881,12 @@ def handleArgs() -> argparse.Namespace:
         type=lambda s: tuple(float(x) for x in s.split(",")) if isinstance(s, str) else None,
         default=None,
     )
+    parser.add_argument(
+        "--mass-in-loss",
+        help="whether to train on the mass",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
 
     parser.add_argument(
         "--plot-gif",
@@ -827,7 +895,9 @@ def handleArgs() -> argparse.Namespace:
         default=False,
     )
     # need do to --wandb to activate, also need --wandb-entity your_wandb_name_here
-    parser.add_argument("--wandb-project", help="the wandb project", type=str, default="n_body")
+    parser.add_argument(
+        "--wandb-project", help="the wandb project", type=str, default="n_body_dynamics"
+    )
 
     return parser.parse_args()
 
@@ -852,6 +922,7 @@ if __name__ == "__main__":
     kwargs = {
         "batch_size": args.batch_size,
         "epochs": args.epochs,
+        "mass_in_loss": args.mass_in_loss,
         "model_dir": model_dir,
         "overwrite_save_model": args.overwrite_save_model,
         "verbose": args.verbose,
@@ -875,6 +946,7 @@ if __name__ == "__main__":
         data_dir,
         args.D,
         args.side_length,
+        args.initial_extent,
         args.n_bodies,
         args.dt,
         args.T_max,
@@ -896,17 +968,14 @@ if __name__ == "__main__":
     model_list = [
         {
             **kwargs,
-            "model_name": "EquivCNNDensity",
-            "model": EquivCNNDensity(
+            "model_name": "EquivDensityDynamics",
+            "model": DensityDynamicsModel(
                 args.D,
-                1,
                 args.n_bodies,
                 args.dt,
                 args.T_max,
                 args.emulator_dt,
-                64,
-                1,
-                conv_filters,
+                models.EquivCNN(args.D, 1, args.n_bodies + 1, 64, 2, conv_filters, key=subkeys[0]),
                 TemporalPointCloudTransformer(
                     args.D,
                     args.D + 1,
@@ -917,16 +986,15 @@ if __name__ == "__main__":
                     3,
                     key=subkeys[1],
                 ),
-                key=subkeys[0],
             ),
-            "lr": 1e-2,
+            "lr": 5e-4,
         },
-        {
-            **kwargs,
-            "model_name": "ZeroBaseline",
-            "model": ZeroBaseline(args.D, args.n_bodies),
-            "lr": 1,
-        },
+        # {
+        #     **kwargs,
+        #     "model_name": "ZeroBaseline",
+        #     "model": ZeroBaseline(args.D, args.n_bodies, args.total_mass),
+        #     "lr": 1,
+        # },
     ]
 
     if args.lr_range is not None:

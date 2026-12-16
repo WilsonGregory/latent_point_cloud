@@ -89,6 +89,14 @@ class MSE(Loss):
         return jnp.mean(jnp.sum((x - y) ** 2, axis=tuple(range(1, x.ndim))))
 
 
+class BatchedMSE(Loss):
+    def __call__(
+        self: Self, x: Float[Array, "batch channels ..."], y: Float[Array, "batch channels ..."]
+    ) -> Float[Array, " batch"]:
+        # mean over batch, squared error over other stuff
+        return jnp.sum((x - y) ** 2, axis=tuple(range(1, x.ndim)))
+
+
 class Mapper:
     """
     Functor for map_and_loss in train, map_loss_in_batches, etc, where arguments can be provided
@@ -129,21 +137,18 @@ class Mapper:
         model: eqx.Module,
         x: Float[Array, "batch channels spatial"],
         y: Float[Array, "batch out_c ..."],
-    ) -> Float[Array, ""]:
+    ) -> Float[Array, " ..."]:
         """
         Equivalent of the map_and_loss function.
         """
         pred_y = self.map(model, x)
-        loss_outputs = [loss_f(pred_y, y) for loss_f in self.losses]
+        # (losses,) or (batch,losses)
+        loss_outputs = jnp.stack([loss_f(pred_y, y) for loss_f in self.losses], axis=-1)
 
-        # if we aren't reducing the batch dimension, we don't want to squeeze it out
-        loss_outputs = jnp.stack(loss_outputs, axis=-1)
-        if len(self.losses) == 1:
-            squeeze_outputs = jnp.squeeze(loss_outputs, axis=0)
-        else:
-            squeeze_outputs = loss_outputs
+        if len(self.losses) == 1:  # squeeze out losses if there is just 1
+            loss_outputs = jnp.squeeze(loss_outputs, axis=-1)  # () or (batch,)
 
-        return squeeze_outputs
+        return loss_outputs  # (), (batch,), (losses,), or (batch,losses)
 
 
 def tensor_to_jax(
@@ -179,6 +184,32 @@ def evaluate(
     compute_loss_pmap = eqx.filter_pmap(mapper, axis_name="pmap_batch", in_axes=(None, 0, 0))
     loss = compute_loss_pmap(inference_model, x, y)
     return jnp.mean(loss, axis=0)
+
+
+def batched_evaluate_loop(
+    mapper: Mapper, model: eqx.Module, dataloader: DataLoader
+) -> Float[Array, "batch ..."]:
+    """
+    A version of evaluate_loop which returns the loss for each data point. This assumes that the
+    call to mapper returns (batch,) or (batch,losses)
+
+    returns:
+        array of losses (batch,) or (batch,losses)
+    """
+    inference_model = eqx.nn.inference_mode(model)
+    compute_loss_pmap = eqx.filter_pmap(mapper, axis_name="pmap_batch", in_axes=(None, 0, 0))
+
+    losses = [
+        compute_loss_pmap(inference_model, tensor_to_jax(x), tensor_to_jax(y))
+        for x, y in dataloader
+    ]
+    losses = jnp.stack(losses, axis=0)  # (n_batches,gpus,batch_per_gpu,losses)
+    if len(mapper.losses) == 1:
+        losses = losses.ravel()
+    else:
+        losses = losses.reshape(-1, len(mapper.losses))
+
+    return losses
 
 
 def evaluate_loop(mapper: Mapper, model: eqx.Module, dataloader: DataLoader) -> Float[Array, ""]:
