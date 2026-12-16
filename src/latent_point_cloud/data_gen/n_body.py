@@ -283,14 +283,14 @@ def gen_initial_bodies(
 
 def get_input_image(
     N: int, indices: Int[Array, "n_bodies D"], masses: Float[Array, " n_bodies"]
-) -> Float[Array, "1 spatial"]:
+) -> Float[Array, " spatial"]:
     """
     Place each body's mass at its pixel on an (N,)*D image, for any dimension D. Bodies are sampled
     without replacement, so no two share a pixel.
     """
     D = indices.shape[1]
     point_mass = jnp.zeros((N,) * D).at[tuple(indices.T)].set(masses)
-    return point_mass[None]
+    return point_mass
 
 
 def compute_gravity_acc(

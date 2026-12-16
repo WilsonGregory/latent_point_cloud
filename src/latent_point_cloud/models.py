@@ -60,3 +60,32 @@ class SelfAttention(eqx.Module):
         h = h + jax.vmap(self.out_proj)(attn_out)
 
         return h + jax.vmap(self.ffn)(jax.vmap(self.ffn_norm)(h))
+
+
+class TransformerNorm(eqx.Module):
+    """
+    A Transformer-style LayerNorm which only operates over the channels. Thus each pixel/particle
+    is treated separately.
+    """
+
+    width: int
+    axis: int
+    layer_norm: eqx.nn.LayerNorm
+
+    def __init__(self: Self, width: int, axis: int = -1) -> None:
+        """
+        Width is the width of the axis specified.
+        """
+        self.width = width
+        self.axis = axis
+        self.layer_norm = eqx.nn.LayerNorm(width)
+
+    def __call__(self: Self, x: Float[Array, "... width"]) -> Float[Array, "... width"]:
+        """
+        Apply the LayerNorm on the appropriate axis. Note that the shape type hint is not a
+        requirement, it is how it will look if self.axis == -1.
+        """
+        assert x.shape[self.axis] == self.width
+        x_t = jnp.moveaxis(x, self.axis, -1)  # move axis to the end
+        x_mapped = jax.vmap(self.layer_norm)(x_t.reshape(-1, self.width)).reshape(x_t.shape)
+        return jnp.moveaxis(x_mapped, -1, self.axis)  # move channels back to axis

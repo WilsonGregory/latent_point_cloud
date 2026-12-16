@@ -11,8 +11,7 @@ import jax
 import jax.numpy as jnp
 import optax
 import torch
-from jax import random
-from jaxtyping import Array, Float, PRNGKeyArray, PyTree
+from jaxtyping import Array, Float, PyTree
 from torch.utils.data import DataLoader
 
 import wandb
